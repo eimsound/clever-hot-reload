@@ -1,0 +1,110 @@
+package stateful_worker
+
+import std.strings.*
+import hot_reload.protocol.*
+import hot_reload.worker.HrWorkerStdio
+import hot_reload.worker.*
+
+// Stateful Worker example demonstrating state preservation across hot reloads.
+// Stdout is reserved for binary protocol frames; stderr is available for logs and trap reports.
+//
+// Supported CALL payloads:
+//   "inc"              -> increments counter by STEP and returns "<TAG>:count=<N>"
+//   "get"              -> returns "<TAG>:count=<N>:label=<L>"
+//   "label <text>"     -> updates label string and returns "<TAG>:label=<L>"
+//   "multiline"        -> returns a two-line payload to demonstrate line-safe CLI escaping
+//   "trap"             -> deliberately triggers a runtime division-by-zero trap
+//                         (verifying clv_install_trap_report() isolation)
+
+fun workerTag(): String = "v1"
+const STEP: U64 = 1u64
+
+data CounterState(val count: U64, val label: String)
+
+impl WorkerHandler for CounterState {
+  fun onHello(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    output.append(encodeHelloPayload(PROTOCOL_VERSION))
+    ResponseOp.Ok
+  }
+
+  fun onCall(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    val command = fromUtf8Lossy(payload)
+    if (command == "inc") {
+      this = this.copy(count = this.count +% STEP)
+      val message = "${workerTag()}:count=${this.count}"
+      output.append(message.utf8)
+      return ResponseOp.Ok
+    }
+    if (command == "get") {
+      val message = "${workerTag()}:count=${this.count}:label=${this.label}"
+      output.append(message.utf8)
+      return ResponseOp.Ok
+    }
+    if (command.startsWith("label ")) {
+      val nextLabel = command.slice(6u64, command.len) ?: ""
+      this = this.copy(label = nextLabel)
+      val message = "${workerTag()}:label=${this.label}"
+      output.append(message.utf8)
+      return ResponseOp.Ok
+    }
+    if (command == "multiline") {
+      val message = "${workerTag()}:line1\nline2"
+      output.append(message.utf8)
+      return ResponseOp.Ok
+    }
+    if (command == "trap") {
+      // Deliberate runtime trap: division by zero (triggers clv_install_trap_report())
+      val zeroDivisor = payload.len - 4u64
+      val boom = 42u64 / zeroDivisor
+      output.pushLe64(boom)
+      return ResponseOp.Ok
+    }
+    val errorMessage = "unknown command: $command"
+    output.append(errorMessage.utf8)
+    ResponseOp.Err
+  }
+
+  fun onSaveState(&mut this, output: &mut Buf<U8>): ResponseOp {
+    output.pushLe64(this.count)
+    val labelBytes = this.label.utf8
+    output.pushLe32(labelBytes.len.truncU32())
+    output.append(labelBytes)
+    ResponseOp.Ok
+  }
+
+  fun onLoadState(&mut this, state: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    if (state.len < 12u64) {
+      output.append(b"invalid state: too short")
+      return ResponseOp.Err
+    }
+    val count = state.loadLe64(0u64)
+    val labelLength = state.loadLe32(8u64).toU64()
+    if (12u64 + labelLength != state.len) {
+      output.append(b"invalid state: length mismatch")
+      return ResponseOp.Err
+    }
+    val labelBytes = state.sub(12u64, labelLength).toBuf()
+    val label = String.fromUtf8(labelBytes) ?: "init"
+    this = CounterState(count, label)
+    ResponseOp.Ok
+  }
+}
+
+partial fun main(io: Io, standardIo: &mut HrWorkerStdio): U8 {
+  val (_, initialError, _, _, _, _, _, _) = io
+  var standardError = initialError
+  var state = CounterState(0u64, "init")
+  val exit = runWorkerStdio(state, standardIo)
+  when (exit) {
+    WorkerExit.Shutdown -> 0u8
+    WorkerExit.Eof -> 0u8
+    is WorkerExit.ProtocolError -> {
+      standardError.println(b"stateful_worker: protocol error")
+      1u8
+    }
+    WorkerExit.IoError -> {
+      standardError.println(b"stateful_worker: stdio write error")
+      1u8
+    }
+  }
+}

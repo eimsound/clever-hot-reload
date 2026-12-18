@@ -1,0 +1,494 @@
+package hot_reload
+
+// Length-prefixed binary frame protocol for Host <-> Worker communication.
+//
+// Wire layout (all integers little-endian):
+//   [op: U8][len: U32 LE][payload: len bytes]
+//
+// Pure Clever, zero OS/C dependencies, suitable for both `clever test` and `clever prove`.
+
+const PROTOCOL_VERSION: U32 = 1u32
+const FRAME_HEADER_SIZE: U64 = 5u64
+const MIN_FRAME_PAYLOAD: U32 = 64u32
+const MAX_FRAME_PAYLOAD: U32 = 16_777_216u32 // 16 MiB default cap
+const MAX_NEGOTIATED_PAYLOAD: U32 = 1_073_741_824u32 // 1 GiB max negotiated cap
+
+// Frame opcodes (pinned 1-byte wire tags)
+@derive(Eq, Show)
+enum FrameOp: U8 {
+  // Request opcodes (Host -> Worker)
+  Hello = 1,
+  Call = 2,
+  SaveState = 3,
+  LoadState = 4,
+  Shutdown = 5,
+  // Response opcodes (Worker -> Host)
+  Ok = 128,
+  Err = 129,
+}
+
+@derive(Eq, Show)
+data FrameHeader(val opcode: FrameOp, val payloadLength: U32)
+
+@derive(Eq, Show)
+data Frame(val opcode: FrameOp, val payload: Bytes)
+
+@derive(Eq, Show)
+data DecodedFrame(val frame: Frame, val nextOffset: U64)
+
+@derive(Eq, Show)
+enum FrameDecodeError {
+  TruncatedHeader,
+  InvalidOp(val opcode: U8),
+  PayloadTooLarge(val length: U32),
+  TruncatedPayload
+}
+
+fun isValidOp(opcode: U8): Bool = FrameOp.fromDiscriminant(opcode) != null
+
+fun isRequestOp(opcode: FrameOp): Bool =
+  when (opcode) {
+    FrameOp.Hello, FrameOp.Call, FrameOp.SaveState, FrameOp.LoadState, FrameOp.Shutdown -> true
+    FrameOp.Ok, FrameOp.Err -> false
+  }
+
+fun isResponseOp(opcode: FrameOp): Bool =
+  when (opcode) {
+    FrameOp.Ok, FrameOp.Err -> true
+    FrameOp.Hello, FrameOp.Call, FrameOp.SaveState, FrameOp.LoadState, FrameOp.Shutdown -> false
+  }
+
+fun opName(opcode: FrameOp): String =
+  when (opcode) {
+    FrameOp.Hello -> "HELLO"
+    FrameOp.Call -> "CALL"
+    FrameOp.SaveState -> "SAVE_STATE"
+    FrameOp.LoadState -> "LOAD_STATE"
+    FrameOp.Shutdown -> "SHUTDOWN"
+    FrameOp.Ok -> "OK"
+    FrameOp.Err -> "ERR"
+  }
+
+// Pure LE32 encoding/decoding helpers (provable over bitvectors)
+fun encodeU32Le0(value: U32): U8 = (value & 0xffu32).truncU8()
+fun encodeU32Le1(value: U32): U8 = ((value >> 8u32) & 0xffu32).truncU8()
+fun encodeU32Le2(value: U32): U8 = ((value >> 16u32) & 0xffu32).truncU8()
+fun encodeU32Le3(value: U32): U8 = ((value >> 24u32) & 0xffu32).truncU8()
+
+fun decodeU32LeBytes(byte0: U8, byte1: U8, byte2: U8, byte3: U8): U32 =
+  byte0.toU32() | (byte1.toU32() << 8u32) | (byte2.toU32() << 16u32) | (byte3.toU32() << 24u32)
+
+fun encodeHeader(opcode: FrameOp, payloadLength: U32): Bytes {
+  var output = Bytes.withCapacity(FRAME_HEADER_SIZE)
+  output.push(opcode.discriminant)
+  output.push(encodeU32Le0(payloadLength))
+  output.push(encodeU32Le1(payloadLength))
+  output.push(encodeU32Le2(payloadLength))
+  output.push(encodeU32Le3(payloadLength))
+  output
+}
+
+fun isValidNegotiatedPayload(maximumPayload: U32): Bool =
+  maximumPayload >= MIN_FRAME_PAYLOAD && maximumPayload <= MAX_NEGOTIATED_PAYLOAD
+
+fun decodeHeaderAt(
+  buffer: &Bytes,
+  offset: U64,
+  maximumPayload: U32? = null
+): Result<FrameHeader, FrameDecodeError> {
+  val limit = maximumPayload ?: MAX_FRAME_PAYLOAD
+  if (offset > buffer.len || buffer.len - offset < FRAME_HEADER_SIZE) {
+    return Err(FrameDecodeError.TruncatedHeader)
+  }
+  val rawOpcode = buffer[offset]
+  val opcode =
+    FrameOp.fromDiscriminant(rawOpcode) ?: return Err(FrameDecodeError.InvalidOp(rawOpcode))
+  val payloadLength = decodeU32LeBytes(
+    buffer[offset + 1u64],
+    buffer[offset + 2u64],
+    buffer[offset + 3u64],
+    buffer[offset + 4u64]
+  )
+  if (payloadLength > limit) {
+    return Err(FrameDecodeError.PayloadTooLarge(payloadLength))
+  }
+  Ok(FrameHeader(opcode, payloadLength))
+}
+
+fun decodeHeader(
+  buffer: &Bytes,
+  maximumPayload: U32? = null
+): Result<FrameHeader, FrameDecodeError> = decodeHeaderAt(buffer, 0u64, maximumPayload)
+
+fun encodeFrameInto(
+  output: &mut Buf<U8>,
+  opcode: FrameOp,
+  payload: &Bytes,
+  maximumPayload: U32? = null
+): Result<U64, FrameDecodeError> {
+  val limit = maximumPayload ?: MAX_FRAME_PAYLOAD
+  if (payload.len > limit.toU64()) {
+    val cappedLength =
+      if (payload.len > 4294967295u64) { 4294967295u32 } else { payload.len.truncU32() }
+    return Err(FrameDecodeError.PayloadTooLarge(cappedLength))
+  }
+  val payloadLength = payload.len.truncU32()
+  output.push(opcode.discriminant)
+  output.push(encodeU32Le0(payloadLength))
+  output.push(encodeU32Le1(payloadLength))
+  output.push(encodeU32Le2(payloadLength))
+  output.push(encodeU32Le3(payloadLength))
+  output.append(payload)
+  Ok(FRAME_HEADER_SIZE + payload.len)
+}
+
+fun encodeFrame(
+  opcode: FrameOp,
+  payload: &Bytes,
+  maximumPayload: U32? = null
+): Result<Bytes, FrameDecodeError> {
+  var output = Bytes.withCapacity(FRAME_HEADER_SIZE +% payload.len)
+  val _ = encodeFrameInto(output, opcode, payload, maximumPayload)?
+  Ok(output)
+}
+
+fun decodeFrameAt(
+  buffer: &Bytes,
+  offset: U64,
+  maximumPayload: U32? = null
+): Result<DecodedFrame, FrameDecodeError> {
+  val header = decodeHeaderAt(buffer, offset, maximumPayload)?
+  val bodyStart = offset + FRAME_HEADER_SIZE
+  val bodyLength = header.payloadLength.toU64()
+  if (buffer.len - bodyStart < bodyLength) {
+    return Err(FrameDecodeError.TruncatedPayload)
+  }
+  val payload = buffer.sub(bodyStart, bodyLength).toBuf()
+  Ok(DecodedFrame(Frame(header.opcode, payload), bodyStart + bodyLength))
+}
+
+fun decodeFrame(
+  buffer: &Bytes,
+  maximumPayload: U32? = null
+): Result<Frame, FrameDecodeError> {
+  val header = decodeHeaderAt(buffer, 0u64, maximumPayload)?
+  val bodyLength = header.payloadLength.toU64()
+  if (buffer.len - FRAME_HEADER_SIZE < bodyLength) {
+    return Err(FrameDecodeError.TruncatedPayload)
+  }
+  val payload = buffer.sub(FRAME_HEADER_SIZE, bodyLength).toBuf()
+  Ok(Frame(header.opcode, payload))
+}
+
+// Standard 4-byte HELLO payload: [protocol_version: U32 LE]
+fun encodeHelloPayload(version: U32? = null): Bytes {
+  val effectiveVersion = version ?: PROTOCOL_VERSION
+  var output = Bytes.withCapacity(4u64)
+  output.push(encodeU32Le0(effectiveVersion))
+  output.push(encodeU32Le1(effectiveVersion))
+  output.push(encodeU32Le2(effectiveVersion))
+  output.push(encodeU32Le3(effectiveVersion))
+  output
+}
+
+// Extended 8-byte HELLO payload: [protocol_version: U32 LE][maximum_payload: U32 LE]
+// Backward-compatible with legacy 4-byte peers because `decodeHelloVersion` reads bytes 0..4.
+fun encodeHelloPayloadWithMax(version: U32, maximumPayload: U32): Bytes {
+  var output = Bytes.withCapacity(8u64)
+  output.push(encodeU32Le0(version))
+  output.push(encodeU32Le1(version))
+  output.push(encodeU32Le2(version))
+  output.push(encodeU32Le3(version))
+  output.push(encodeU32Le0(maximumPayload))
+  output.push(encodeU32Le1(maximumPayload))
+  output.push(encodeU32Le2(maximumPayload))
+  output.push(encodeU32Le3(maximumPayload))
+  output
+}
+
+fun decodeHelloVersion(payload: &Bytes): U32? {
+  if (payload.len < 4u64) { return null }
+  decodeU32LeBytes(payload[0u64], payload[1u64], payload[2u64], payload[3u64])
+}
+
+fun decodeHelloMaxPayload(payload: &Bytes): U32? {
+  if (payload.len < 8u64) { return null }
+  decodeU32LeBytes(payload[4u64], payload[5u64], payload[6u64], payload[7u64])
+}
+
+// ---- Machine-checked laws -----------------------------------------------------------
+
+law u32LeRoundTrip(value: U32):
+  decodeU32LeBytes(
+    encodeU32Le0(value),
+    encodeU32Le1(value),
+    encodeU32Le2(value),
+    encodeU32Le3(value)
+  ) == value
+  proof by bv
+
+law validOpDiscriminant(rawOpcode: U8):
+  isValidOp(rawOpcode) ==
+  (rawOpcode == FrameOp.Hello.discriminant ||
+      rawOpcode == FrameOp.Call.discriminant ||
+      rawOpcode == FrameOp.SaveState.discriminant ||
+      rawOpcode == FrameOp.LoadState.discriminant ||
+      rawOpcode == FrameOp.Shutdown.discriminant ||
+      rawOpcode == FrameOp.Ok.discriminant ||
+      rawOpcode == FrameOp.Err.discriminant)
+  proof by
+    cases rawOpcode == 1u8
+    simp
+    cases rawOpcode == 2u8
+    simp
+    cases rawOpcode == 3u8
+    simp
+    cases rawOpcode == 4u8
+    simp
+    cases rawOpcode == 5u8
+    simp
+    cases rawOpcode == 128u8
+    simp
+    cases rawOpcode == 129u8
+    simp
+
+law frameOpDiscriminantRoundTrip(opcode: FrameOp):
+  FrameOp.fromDiscriminant(opcode.discriminant) == opcode
+  proof by
+    cases opcode
+    simp
+
+law requestResponsePartition(opcode: FrameOp):
+  isRequestOp(opcode) != isResponseOp(opcode)
+  proof by
+    cases opcode
+    simp
+
+law headerRoundTrip(opcode: FrameOp, payloadLength: U32):
+  payloadLength > MAX_FRAME_PAYLOAD ||
+  decodeHeader(encodeHeader(opcode, payloadLength)) == Ok(FrameHeader(opcode, payloadLength))
+  proof by lean:
+    intro opcode payloadLength
+    have hrt := u32LeRoundTrip payloadLength
+    unfold u32LeRoundTrip.stmt at hrt
+    simp only [pure, Except.pure, Except.ok.injEq, beq_iff_eq] at hrt
+    by_cases hgt : payloadLength > MAX_FRAME_PAYLOAD
+    · simp only [decide_eq_true hgt, ↓reduceIte, pure, Except.pure]
+    · have hdec : decodeHeader (encodeHeader opcode payloadLength) Option.none =
+          Except.ok (Result.ok (FrameHeader.mk opcode payloadLength)) := by
+        cases opcode <;> (
+          unfold decodeHeader decodeHeaderAt encodeHeader FRAME_HEADER_SIZE
+          dsimp only
+          simp [hrt, hgt]
+          rfl)
+      cases opcode <;> (
+        simp only [decide_eq_false hgt, ↓reduceIte, hdec, pure, Pure.pure,
+          bind, Bind.bind, Except.pure, Except.bind, beq_self_eq_true]
+        rfl)
+
+law helloVersionRoundTrip(value: U32):
+  decodeHelloVersion(encodeHelloPayload(value)) == value
+  proof by
+    simp [u32LeRoundTrip]
+
+law helloMaxPayloadRoundTrip(version: U32, maximumPayload: U32):
+  decodeHelloVersion(encodeHelloPayloadWithMax(version, maximumPayload)) == version &&
+  decodeHelloMaxPayload(encodeHelloPayloadWithMax(version, maximumPayload)) == maximumPayload
+  proof by lean:
+    intro version maximumPayload
+    have hver := u32LeRoundTrip version
+    unfold u32LeRoundTrip.stmt at hver
+    simp only [pure, Except.pure, Except.ok.injEq, beq_iff_eq] at hver
+    have hmax := u32LeRoundTrip maximumPayload
+    unfold u32LeRoundTrip.stmt at hmax
+    simp only [pure, Except.pure, Except.ok.injEq, beq_iff_eq] at hmax
+    have hdecVer : decodeHelloVersion (encodeHelloPayloadWithMax version maximumPayload) =
+        Except.ok (Option.some version) := by
+      unfold decodeHelloVersion encodeHelloPayloadWithMax
+      dsimp only
+      simp [hver]
+    have hdecMax : decodeHelloMaxPayload (encodeHelloPayloadWithMax version maximumPayload) =
+        Except.ok (Option.some maximumPayload) := by
+      unfold decodeHelloMaxPayload encodeHelloPayloadWithMax
+      dsimp only
+      simp [hmax]
+    simp only [hdecVer, hdecMax, pure, Pure.pure, bind, Bind.bind,
+      Except.pure, Except.bind, beq_self_eq_true, ↓reduceIte]
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+private fun checkRoundTrip(opcode: FrameOp, payload: &Bytes): Bool {
+  val wireResult = encodeFrame(opcode, payload)
+  when (wireResult) {
+    is Err -> false
+    is Ok -> {
+      if (wireResult.value.len != FRAME_HEADER_SIZE + payload.len) { return false }
+      val decodedResult = decodeFrame(wireResult.value)
+      when (decodedResult) {
+        is Err -> false
+        is Ok -> decodedResult.value.opcode == opcode && decodedResult.value.payload == payload
+      }
+    }
+  }
+}
+
+private fun isHeaderErr(
+  result: &Result<FrameHeader, FrameDecodeError>,
+  expected: FrameDecodeError
+): Bool =
+  when (result) {
+    is Ok -> false
+    is Err -> result.error == expected
+  }
+
+private fun isBytesErr(
+  result: &Result<Bytes, FrameDecodeError>,
+  expected: FrameDecodeError
+): Bool =
+  when (result) {
+    is Ok -> false
+    is Err -> result.error == expected
+  }
+
+private fun isFrameErr(
+  result: &Result<Frame, FrameDecodeError>,
+  expected: FrameDecodeError
+): Bool =
+  when (result) {
+    is Ok -> false
+    is Err -> result.error == expected
+  }
+
+private fun rawHeader(rawOpcode: U8, payloadLength: U32): Bytes {
+  var output = Bytes.withCapacity(FRAME_HEADER_SIZE)
+  output.push(rawOpcode)
+  output.push(encodeU32Le0(payloadLength))
+  output.push(encodeU32Le1(payloadLength))
+  output.push(encodeU32Le2(payloadLength))
+  output.push(encodeU32Le3(payloadLength))
+  output
+}
+
+test "protocol header and frame round-trip for all opcodes" {
+  val payload = x"000102fffe42616263"
+  check(checkRoundTrip(FrameOp.Hello, payload))
+  check(checkRoundTrip(FrameOp.Call, payload))
+  check(checkRoundTrip(FrameOp.SaveState, payload))
+  check(checkRoundTrip(FrameOp.LoadState, payload))
+  check(checkRoundTrip(FrameOp.Shutdown, payload))
+  check(checkRoundTrip(FrameOp.Ok, payload))
+  check(checkRoundTrip(FrameOp.Err, payload))
+}
+
+test "protocol empty payload and hello version round-trip" {
+  val empty = Bytes()
+  check(checkRoundTrip(FrameOp.SaveState, empty))
+  check(checkRoundTrip(FrameOp.Shutdown, empty))
+
+  val hello = encodeHelloPayload(PROTOCOL_VERSION)
+  checkEq(hello.len, 4u64)
+  checkEq(decodeHelloVersion(hello) ?: 0u32, PROTOCOL_VERSION)
+  val shortHello = decodeHelloVersion(b"123")
+  val isMissing = when (shortHello) {
+    null -> true
+    else -> false
+  }
+  check(isMissing)
+}
+
+test "protocol multi-frame stream decoding" {
+  var stream = Bytes()
+  val helloEncodeResult = encodeFrameInto(stream, FrameOp.Hello, encodeHelloPayload(1u32))
+  val callEncodeResult = encodeFrameInto(stream, FrameOp.Call, b"ping")
+  val shutdownEncodeResult = encodeFrameInto(stream, FrameOp.Shutdown, Bytes())
+  check(helloEncodeResult is Ok && callEncodeResult is Ok && shutdownEncodeResult is Ok)
+
+  val firstDecoded = decodeFrameAt(stream, 0u64)
+  val streamValid =
+    when (firstDecoded) {
+      is Err -> false
+      is Ok ->
+        if (firstDecoded.value.frame.opcode != FrameOp.Hello || (decodeHelloVersion(firstDecoded.value.frame.payload) ?: 0u32) != 1u32) {
+          false
+        } else {
+          val secondDecoded = decodeFrameAt(stream, firstDecoded.value.nextOffset)
+          when (secondDecoded) {
+            is Err -> false
+            is Ok ->
+              if (secondDecoded.value.frame.opcode != FrameOp.Call || secondDecoded.value.frame.payload != b"ping") {
+                false
+              } else {
+                val thirdDecoded = decodeFrameAt(stream, secondDecoded.value.nextOffset)
+                when (thirdDecoded) {
+                  is Err -> false
+                  is Ok ->
+                    thirdDecoded.value.frame.opcode == FrameOp.Shutdown &&
+                    thirdDecoded.value.frame.payload.len == 0u64 &&
+                    thirdDecoded.value.nextOffset == stream.len
+                }
+              }
+          }
+        }
+    }
+  check(streamValid)
+}
+
+test "protocol error and boundary conditions" {
+  // Empty and short headers
+  val emptyHeaderResult = decodeHeader(Bytes())
+  val shortHeaderResult = decodeHeader(x"01020304")
+  check(isHeaderErr(emptyHeaderResult, FrameDecodeError.TruncatedHeader))
+  check(isHeaderErr(shortHeaderResult, FrameDecodeError.TruncatedHeader))
+
+  // Invalid opcodes
+  val zeroOpcodeResult = decodeHeader(rawHeader(0u8, 0u32))
+  val unknownOpcodeResult = decodeHeader(rawHeader(99u8, 0u32))
+  check(isHeaderErr(zeroOpcodeResult, FrameDecodeError.InvalidOp(0u8)))
+  check(isHeaderErr(unknownOpcodeResult, FrameDecodeError.InvalidOp(99u8)))
+
+  // Payload too large
+  val oversizedHeader = encodeHeader(FrameOp.Call, 100u32)
+  val oversizedHeaderResult = decodeHeader(oversizedHeader, 64u32)
+  val oversizedEncodeResult = encodeFrame(FrameOp.Call, b"12345", 4u32)
+  check(isHeaderErr(oversizedHeaderResult, FrameDecodeError.PayloadTooLarge(100u32)))
+  check(isBytesErr(oversizedEncodeResult, FrameDecodeError.PayloadTooLarge(5u32)))
+
+  // Truncated payload (header claims 10 bytes, only 3 present)
+  var truncatedFrame = encodeHeader(FrameOp.Call, 10u32)
+  truncatedFrame.append(b"abc")
+  val truncatedFrameResult = decodeFrame(truncatedFrame)
+  check(isFrameErr(truncatedFrameResult, FrameDecodeError.TruncatedPayload))
+}
+
+private fun isNoneU32(value: U32?): Bool = value == null
+
+test "protocol 8-byte HELLO maxPayload codec and backward compatibility" {
+  // 8-byte HELLO round-trips version and maxPayload (including > 16 MiB and minimum cap)
+  val largeHello = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 33_554_432u32)
+  checkEq(largeHello.len, 8u64)
+  checkEq(decodeHelloVersion(largeHello) ?: 0u32, PROTOCOL_VERSION)
+  checkEq(decodeHelloMaxPayload(largeHello) ?: 0u32, 33_554_432u32)
+
+  val minimumHello = encodeHelloPayloadWithMax(PROTOCOL_VERSION, MIN_FRAME_PAYLOAD)
+  checkEq(minimumHello.len, 8u64)
+  checkEq(decodeHelloVersion(minimumHello) ?: 0u32, PROTOCOL_VERSION)
+  checkEq(decodeHelloMaxPayload(minimumHello) ?: 0u32, MIN_FRAME_PAYLOAD)
+
+  // Legacy 4-byte HELLO decodes version and returns null for maxPayload
+  val legacyHello = encodeHelloPayload()
+  checkEq(legacyHello.len, 4u64)
+  checkEq(decodeHelloVersion(legacyHello) ?: 0u32, PROTOCOL_VERSION)
+  check(isNoneU32(decodeHelloMaxPayload(legacyHello)))
+
+  // Truncated 7-byte HELLO still decodes version (bytes 0..4) and returns null for maxPayload
+  val sevenByteHello = x"01000000400000"
+  checkEq(decodeHelloVersion(sevenByteHello) ?: 0u32, 1u32)
+  check(isNoneU32(decodeHelloMaxPayload(sevenByteHello)))
+
+  // Negotiated payload bounds
+  check(!isValidNegotiatedPayload(MIN_FRAME_PAYLOAD - 1u32))
+  check(isValidNegotiatedPayload(MIN_FRAME_PAYLOAD))
+  check(isValidNegotiatedPayload(MAX_FRAME_PAYLOAD))
+  check(isValidNegotiatedPayload(MAX_NEGOTIATED_PAYLOAD))
+  check(!isValidNegotiatedPayload(MAX_NEGOTIATED_PAYLOAD + 1u32))
+}

@@ -1,0 +1,429 @@
+package hot_reload
+
+import std.strings.*
+import std.path.pathParent
+import self.proc.*
+
+// Build configuration, runtime launch configuration, and incremental `clever c --exe --split-units` builder.
+
+data LaunchConfig(
+  val outputBinary: String,
+  val applicationArguments: StringList
+)
+
+data BuildConfig(
+  val entry: String,
+  val projectDirectory: String,
+  val outputBinary: String,
+  val cleverBinary: String,
+  val links: StringList,
+  val splitUnits: Bool,
+  val enableHostCapabilities: Bool,
+  val profile: String,
+  val debug: Bool,
+  val buildCommand: String
+)
+
+@derive(Eq, Show)
+data BuildResult(
+  val succeeded: Bool,
+  val exitCode: U32,
+  val elapsedMilliseconds: U64,
+  val output: String
+)
+
+const BUILD_CAPTURE_CAP: U64 = 262_144u64
+
+@derive(Eq, Show)
+enum BuildPollOutcome {
+  Idle,
+  Running,
+  Finished(val result: BuildResult)
+}
+
+// Live non-blocking build process and its reusable capture buffers.
+// Constructed exclusively by `startBuild` with a valid non-zero `processHandle`.
+// Drains stdout and stderr pipes on every `pollStep` under a 256 KiB cap per stream so verbose
+// builds never deadlock on OS pipe buffers or OOM the host.
+data ActiveBuild(
+  val processHandle: U64,
+  val startMilliseconds: U64,
+  val standardErrorCapture: Bytes,
+  val standardOutputCapture: Bytes,
+  val scratch: Bytes,
+  val maximumCapture: U64
+)
+
+// Explicit state machine slot for an optional in-flight build (`Idle` vs `Running`).
+// Eliminates magic `0u64` handle sentinels and prevents unrepresentable handle/finished states.
+enum BuildSlot {
+  Idle,
+  Running(val build: ActiveBuild)
+}
+
+internal fun encodeBuildCommand(config: &BuildConfig): (String, Bytes) {
+  var encodedArguments = Bytes()
+  var spawnWorkingDirectory = ""
+  if (config.buildCommand.len > 0u64) {
+    pushArg(encodedArguments, "/bin/sh")
+    pushArg(encodedArguments, "-c")
+    pushArg(encodedArguments, config.buildCommand)
+    spawnWorkingDirectory = config.projectDirectory.share()
+  } else {
+    pushArg(encodedArguments, config.cleverBinary)
+    pushArg(encodedArguments, "c")
+    pushArg(encodedArguments, config.entry)
+    pushArg(encodedArguments, "--exe")
+    if (config.splitUnits) {
+      pushArg(encodedArguments, "--split-units")
+    }
+    if (config.enableHostCapabilities) {
+      pushArg(encodedArguments, "--caps=host")
+    }
+    if (config.profile == "dev") {
+      pushArg(encodedArguments, "--dev")
+    } else if (config.profile == "release") {
+      pushArg(encodedArguments, "--release")
+    } else if (config.profile == "asan") {
+      pushArg(encodedArguments, "--asan")
+    }
+    if (config.debug) {
+      pushArg(encodedArguments, "-g")
+    }
+    for (i in 0u64 until config.links.size()) {
+      pushArg(encodedArguments, "--link")
+      pushArg(encodedArguments, config.links.at(i))
+    }
+    pushArg(encodedArguments, "-o")
+    pushArg(encodedArguments, config.outputBinary)
+  }
+  (spawnWorkingDirectory, encodedArguments)
+}
+
+internal fun combineBuildOutput(
+  standardErrorCapture: &Bytes,
+  standardOutputCapture: &Bytes
+): String {
+  var combined = Bytes.withCapacity(standardErrorCapture.len +% standardOutputCapture.len)
+  combined.append(standardErrorCapture)
+  if (standardOutputCapture.len > 0u64) {
+    if (combined.len > 0u64 && combined[combined.len - 1u64] != 10u8) {
+      combined.push(10u8)
+    }
+    combined.append(standardOutputCapture)
+  }
+  fromUtf8Lossy(combined)
+}
+
+internal fun buildResultFromRawStatus(
+  rawStatus: U64,
+  elapsedMilliseconds: U64,
+  outputText: String
+): BuildResult {
+  val exitStatus = decodeExitStatus(rawStatus)
+  if (exitStatus == null) {
+    return BuildResult(false, 1u32, elapsedMilliseconds, outputText)
+  }
+  if (!exitStatus.signaled && exitStatus.code == 0u32) {
+    return BuildResult(true, 0u32, elapsedMilliseconds, outputText)
+  }
+  val code = if (exitStatus.signaled) { 128u32 +% exitStatus.code } else { exitStatus.code }
+  BuildResult(false, code, elapsedMilliseconds, outputText)
+}
+
+fun buildSpawnFailureResult(hostProc: &mut HrHostProc, elapsedMilliseconds: U64): BuildResult =
+  BuildResult(
+    false,
+    127u32,
+    elapsedMilliseconds,
+    formatLastSpawnError(hostProc, "failed to spawn build process")
+  )
+
+// Spawn a non-blocking build process (`clever c ...` or `--build-cmd`).
+// Returns `null` if spawning fails (inspect `buildSpawnFailureResult(hostProc, elapsed)`).
+partial fun startBuild(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  config: &BuildConfig,
+  clock: &mut Clock
+): ActiveBuild? {
+  val startMilliseconds = nowMillis(clock)
+
+  // Ensure output directory exists
+  val outputParent = pathParent(config.outputBinary)
+  if (outputParent != null && outputParent.len > 0u64) {
+    discardU64(hostFs.fsMkdirP(outputParent.utf8))
+  }
+
+  val (spawnWorkingDirectory, encodedArguments) = encodeBuildCommand(config)
+  val processHandle = hostProc.procSpawn(
+    spawnWorkingDirectory.utf8,
+    encodedArguments,
+    HR_SPAWN_CAPTURE_OUT | HR_SPAWN_NEW_PGROUP
+  )
+  if (processHandle == 0u64) {
+    return null
+  }
+  ActiveBuild(
+    processHandle,
+    startMilliseconds,
+    Bytes(),
+    Bytes(),
+    Bytes.zeros(4096u64),
+    BUILD_CAPTURE_CAP
+  )
+}
+
+private fun slotActiveHandle(slot: &BuildSlot): U64? =
+  when (slot) {
+    BuildSlot.Idle -> null
+    is BuildSlot.Running -> slot.build.processHandle
+  }
+
+private fun cloneSlotBuild(slot: &BuildSlot): ActiveBuild? =
+  when (slot) {
+    BuildSlot.Idle -> null
+    is BuildSlot.Running -> Some(
+      ActiveBuild(
+        slot.build.processHandle,
+        slot.build.startMilliseconds,
+        slot.build.standardErrorCapture.share(),
+        slot.build.standardOutputCapture.share(),
+        slot.build.scratch.share(),
+        slot.build.maximumCapture
+      )
+    )
+  }
+
+fun idleBuildSlot(): BuildSlot = BuildSlot.Idle
+
+fun ActiveBuild.handle(&this): U64 = this.processHandle
+
+fun BuildSlot.isActive(&this): Bool = slotActiveHandle(this) != null
+
+fun BuildSlot.handle(&this): U64? = slotActiveHandle(this)
+
+// Advance an in-flight build by draining stdout/stderr non-blockingly and checking exit status.
+partial fun BuildSlot.pollStep(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  clock: &mut Clock
+): BuildPollOutcome {
+  var detached = cloneSlotBuild(this) ?: return BuildPollOutcome.Idle
+  // Detach reusable capture buffers from `this` and `detached` so `rc == 1` avoids copies across polls.
+  this = BuildSlot.Idle
+  val processHandle = detached.processHandle
+  val startMilliseconds = detached.startMilliseconds
+  val maximumCapture = detached.maximumCapture
+  var standardErrorCapture = detached.standardErrorCapture.share()
+  var standardOutputCapture = detached.standardOutputCapture.share()
+  var scratch = detached.scratch.share()
+  detached =
+    ActiveBuild(processHandle, startMilliseconds, Bytes(), Bytes(), Bytes(), maximumCapture)
+
+  pipeDrainCappedWith(
+    hostProc,
+    processHandle,
+    HR_PIPE_STDERR,
+    scratch,
+    standardErrorCapture,
+    maximumCapture
+  )
+  pipeDrainCappedWith(
+    hostProc,
+    processHandle,
+    HR_PIPE_STDOUT,
+    scratch,
+    standardOutputCapture,
+    maximumCapture
+  )
+
+  val done = hostProc.procPoll(processHandle)
+  if (done != 1u64 && done != HR_ERR) {
+    this = BuildSlot.Running(
+      ActiveBuild(
+        processHandle,
+        startMilliseconds,
+        standardErrorCapture,
+        standardOutputCapture,
+        scratch,
+        maximumCapture
+      )
+    )
+    return BuildPollOutcome.Running
+  }
+
+  pipeDrainCappedUntilEofWith(
+    hostProc,
+    processHandle,
+    HR_PIPE_STDERR,
+    100u64,
+    scratch,
+    standardErrorCapture,
+    maximumCapture
+  )
+  pipeDrainCappedUntilEofWith(
+    hostProc,
+    processHandle,
+    HR_PIPE_STDOUT,
+    100u64,
+    scratch,
+    standardOutputCapture,
+    maximumCapture
+  )
+
+  val rawStatus = hostProc.procStatus(processHandle)
+  discardU64(hostProc.procFree(processHandle))
+  val elapsedMilliseconds = nowMillis(clock) -% startMilliseconds
+  val outputText = combineBuildOutput(standardErrorCapture, standardOutputCapture)
+  BuildPollOutcome.Finished(buildResultFromRawStatus(rawStatus, elapsedMilliseconds, outputText))
+}
+
+// Terminate and clean up an in-flight build process (idempotent when `BuildSlot.Idle`).
+partial fun BuildSlot.cancel(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+) {
+  val processHandle = slotActiveHandle(this) ?: return
+  this = BuildSlot.Idle
+  discardU64(procStop(hostProc, processHandle, 500u64, clock, network, poller))
+  discardU64(hostProc.procFree(processHandle))
+}
+
+// Build the target Clever executable using `clever c <entry> --exe --split-units`
+// (or a custom `--build-cmd` shell override). Synchronous wrapper over `BuildSlot`.
+partial fun compileTarget(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  config: &BuildConfig,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): BuildResult {
+  val startMilliseconds = nowMillis(clock)
+  val startedBuild = startBuild(hostProc, hostFs, config, clock)
+  if (startedBuild == null) {
+    val elapsedMilliseconds = nowMillis(clock) -% startMilliseconds
+    return buildSpawnFailureResult(hostProc, elapsedMilliseconds)
+  }
+
+  var buildSlot = BuildSlot.Running(startedBuild)
+  while (true) {
+    val outcome = buildSlot.pollStep(hostProc, clock)
+    when (outcome) {
+      is BuildPollOutcome.Finished -> return BuildResult(
+        outcome.result.succeeded,
+        outcome.result.exitCode,
+        outcome.result.elapsedMilliseconds,
+        outcome.result.output.share()
+      )
+      BuildPollOutcome.Idle ->
+        return BuildResult(false, 1u32, nowMillis(clock) -% startMilliseconds, "")
+      BuildPollOutcome.Running -> {
+        if (network.stopped() != 0u64) {
+          buildSlot.cancel(hostProc, clock, network, poller)
+          val elapsedMilliseconds = nowMillis(clock) -% startMilliseconds
+          return BuildResult(false, 143u32, elapsedMilliseconds, "")
+        }
+        // Poll build pipes instead of blind sleeping so build completion wakes with ~0ms latency.
+        val activeHandle = buildSlot.handle()
+        if (activeHandle != null) {
+          discardU64(hostProc.pipePollOutErr(activeHandle, 10u64))
+        }
+      }
+    }
+  }
+  BuildResult(false, 1u32, nowMillis(clock) -% startMilliseconds, "")
+}
+
+internal fun encodeAppArgv(launch: &LaunchConfig): Bytes {
+  var encodedArguments = Bytes()
+  pushArg(encodedArguments, launch.outputBinary)
+  for (i in 0u64 until launch.applicationArguments.size()) {
+    pushArg(encodedArguments, launch.applicationArguments.at(i))
+  }
+  encodedArguments
+}
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+test "runner build encodes clever c arguments and custom buildCommand" {
+  var links = stringList()
+  links.add("/tmp/libworker.a")
+  val defaultConfig = BuildConfig(
+    "/proj/src/main.clvr",
+    "/proj",
+    "/proj/.hot-reload/app",
+    "clever",
+    links,
+    true,
+    true,
+    "release",
+    true,
+    ""
+  )
+  val (defaultWorkingDirectory, defaultArguments) = encodeBuildCommand(defaultConfig)
+  checkEq(defaultWorkingDirectory, "")
+  checkEq(
+    defaultArguments,
+    b"clever\x00c\x00/proj/src/main.clvr\x00--exe\x00--split-units\x00--caps=host\x00--release\x00-g\x00--link\x00/tmp/libworker.a\x00-o\x00/proj/.hot-reload/app\x00"
+  )
+
+  val customConfig = BuildConfig(
+    "/proj/src/main.clvr",
+    "/proj",
+    "/proj/.hot-reload/app",
+    "clever",
+    stringList(),
+    false,
+    false,
+    "",
+    false,
+    "make worker"
+  )
+  val (customWorkingDirectory, customArguments) = encodeBuildCommand(customConfig)
+  checkEq(customWorkingDirectory, "/proj")
+  checkEq(customArguments, b"/bin/sh\x00-c\x00make worker\x00")
+}
+
+test "runner build combines stderr and stdout and decodes exit status" {
+  checkEq(combineBuildOutput(b"err line", b"out line"), "err line\nout line")
+  checkEq(combineBuildOutput(b"err line\n", b"out line"), "err line\nout line")
+  checkEq(combineBuildOutput(b"", b"only out"), "only out")
+  checkEq(combineBuildOutput(b"only err", b""), "only err")
+
+  val okResult = buildResultFromRawStatus(0u64, 42u64, "ok")
+  check(okResult.succeeded)
+  checkEq(okResult.exitCode, 0u32)
+  checkEq(okResult.elapsedMilliseconds, 42u64)
+
+  val failResult = buildResultFromRawStatus(2u64, 15u64, "error")
+  check(!failResult.succeeded)
+  checkEq(failResult.exitCode, 2u32)
+
+  // Signaled SIGTERM (bit 32 set, signal 15 -> 128 + 15 = 143)
+  val signaledRaw = (1u64 << 32u64) | 15u64
+  val signaledResult = buildResultFromRawStatus(signaledRaw, 9u64, "killed")
+  check(!signaledResult.succeeded)
+  checkEq(signaledResult.exitCode, 143u32)
+
+  val errorResult = buildResultFromRawStatus(HR_ERR, 5u64, "bad")
+  check(!errorResult.succeeded)
+  checkEq(errorResult.exitCode, 1u32)
+
+  val idle = idleBuildSlot()
+  check(!idle.isActive())
+  val idleHandle = idle.handle()
+  check(if (idleHandle == null) { true } else { false })
+
+  val running = BuildSlot.Running(
+    ActiveBuild(42u64, 100u64, Bytes(), Bytes(), Bytes(), BUILD_CAPTURE_CAP)
+  )
+  check(running.isActive())
+  val runningHandle = running.handle()
+  check(if (runningHandle != null) { true } else { false })
+  checkEq(running.handle() ?: 0u64, 42u64)
+}

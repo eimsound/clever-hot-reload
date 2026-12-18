@@ -1,0 +1,168 @@
+package hot_reload
+
+import self.proc.*
+import self.watcher.*
+
+// General `air` mode: watch -> incremental build -> stop old -> spawn new.
+
+data AirConfig(
+  val build: BuildConfig,
+  val launch: LaunchConfig,
+  val extraWatch: StringList,
+  val debounceMilliseconds: U64,
+  val pollMilliseconds: U64,
+  val graceMilliseconds: U64
+)
+
+internal fun logWatchedRoots(hostStdio: &mut HrHostStdio, roots: &StringList) {
+  logErr(hostStdio, "[hot-reload] watching ${roots.size()} root(s):")
+  for (i in 0u64 until roots.size()) {
+    logErr(hostStdio, "[hot-reload]   - ${roots.at(i)}")
+  }
+}
+
+internal fun flushWatcherWarnings(hostStdio: &mut HrHostStdio, watcher: &mut WatchSession) {
+  if (!watcher.hasWarnings()) { return }
+  val warnings = watcher.takeWarnings()
+  for (i in 0u64 until warnings.size()) {
+    logErr(hostStdio, warnings.at(i))
+  }
+}
+
+private partial fun spawnAirChild(hostProc: &mut HrHostProc, launch: &LaunchConfig): U64 {
+  val encodedArguments = encodeAppArgv(launch)
+  // Native bridge automatically drops NEW_PGROUP when stdin is a TTY to prevent SIGTTIN stops.
+  hostProc.procSpawn(b"", encodedArguments, HR_SPAWN_INHERIT | HR_SPAWN_NEW_PGROUP)
+}
+
+partial fun runAirMode(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  air: &AirConfig,
+  clock: &mut Clock,
+  network: &mut Net
+): U8 {
+  discardU64(network.trapSignals())
+  val poller = network.poller()
+  val watchFilter = defaultWatchFilter()
+  var excludedPaths = stringList()
+  excludedPaths.add(air.build.outputBinary.share())
+  var watcher = watchSessionWith(
+    hostFs,
+    air.build.projectDirectory,
+    air.extraWatch,
+    air.debounceMilliseconds,
+    watchFilter,
+    excludedPaths
+  )
+  flushWatcherWarnings(hostStdio, watcher)
+  logErr(
+    hostStdio,
+    "[hot-reload] mode=air entry=${air.build.entry} debounce=${air.debounceMilliseconds}ms"
+  )
+  logWatchedRoots(hostStdio, watcher.watchedRoots())
+
+  var pollEventBuffer = Bytes.zeros(16u64)
+  var child = 0u64
+  var generation = 0u64
+
+  // Initial build + launch
+  val initialBuild = compileTarget(hostProc, hostFs, air.build, clock, network, poller)
+  if (initialBuild.succeeded) {
+    generation = generation +% 1u64
+    logErr(
+      hostStdio,
+      "[hot-reload] build #$generation ok (${initialBuild.elapsedMilliseconds}ms), starting ${air.launch.outputBinary}"
+    )
+    child = spawnAirChild(hostProc, air.launch)
+    if (child == 0u64) {
+      val errorMessage =
+        formatLastSpawnError(
+          hostProc,
+          "[hot-reload] error: failed to spawn ${air.launch.outputBinary}"
+        )
+      logErr(hostStdio, errorMessage)
+    } else {
+      val pid = hostProc.procPid(child)
+      logErr(hostStdio, "[hot-reload] running pid=$pid (gen #$generation)")
+    }
+  } else {
+    logErr(
+      hostStdio,
+      "[hot-reload] build failed (${initialBuild.elapsedMilliseconds}ms), waiting for next change:"
+    )
+    if (initialBuild.output.len > 0u64) { logErr(hostStdio, initialBuild.output) }
+  }
+
+  while (network.stopped() == 0u64) {
+    // Check if child exited on its own
+    if (child != 0u64 && hostProc.procPoll(child) == 1u64) {
+      val rawStatus = hostProc.procStatus(child)
+      val exitStatus = decodeExitStatus(rawStatus)
+      if (exitStatus != null) {
+        val statusValue = ExitStatus(exitStatus.signaled, exitStatus.code)
+        logErr(hostStdio, "[hot-reload] process exited (${formatExitStatus(statusValue)})")
+      } else {
+        logErr(hostStdio, "[hot-reload] process exited")
+      }
+      discardU64(hostProc.procFree(child))
+      child = 0u64
+    }
+
+    // Scan for source changes (zero-allocation fast path when unchanged)
+    val triggerPathOption = watcher.tick(hostFs, clock)
+    flushWatcherWarnings(hostStdio, watcher)
+    if (triggerPathOption != null) {
+      val triggerPath = triggerPathOption
+      logErr(hostStdio, "[hot-reload] change detected ($triggerPath), rebuilding...")
+      // Re-discover watch roots in case clever.toml [deps] changed
+      watcher.refreshRoots(hostFs)
+      flushWatcherWarnings(hostStdio, watcher)
+
+      val buildResult = compileTarget(hostProc, hostFs, air.build, clock, network, poller)
+      if (!buildResult.succeeded) {
+        logErr(
+          hostStdio,
+          "[hot-reload] build failed (${buildResult.elapsedMilliseconds}ms), keeping watcher alive:"
+        )
+        if (buildResult.output.len > 0u64) { logErr(hostStdio, buildResult.output) }
+      } else {
+        if (child != 0u64) {
+          val oldPid = hostProc.procPid(child)
+          logErr(hostStdio, "[hot-reload] stopping old process pid=$oldPid...")
+          discardU64(procStop(hostProc, child, air.graceMilliseconds, clock, network, poller))
+          discardU64(hostProc.procFree(child))
+          child = 0u64
+        }
+        generation = generation +% 1u64
+        child = spawnAirChild(hostProc, air.launch)
+        if (child == 0u64) {
+          val errorMessage =
+            formatLastSpawnError(
+              hostProc,
+              "[hot-reload] error: failed to spawn ${air.launch.outputBinary}"
+            )
+          logErr(hostStdio, errorMessage)
+        } else {
+          val newPid = hostProc.procPid(child)
+          logErr(
+            hostStdio,
+            "[hot-reload] reloaded gen #$generation in ${buildResult.elapsedMilliseconds}ms (pid=$newPid)"
+          )
+        }
+      }
+    }
+
+    val waitMilliseconds = watcher.pollTimeoutMs(air.pollMilliseconds, nowMillis(clock))
+    sleepMsWith(network, poller, waitMilliseconds, pollEventBuffer)
+  }
+
+  logErr(hostStdio, "[hot-reload] shutting down...")
+  if (child != 0u64) {
+    discardU64(procStop(hostProc, child, air.graceMilliseconds, clock, network, poller))
+    discardU64(hostProc.procFree(child))
+  }
+  discardU64(network.close(poller))
+  0u8
+}

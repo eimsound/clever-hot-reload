@@ -1,0 +1,55 @@
+package hot_reload
+
+import self.proc.*
+
+// Direct mode (`--no-hot-reload` / `--hot-reload=false`): single build + foreground run
+// (no pgroup isolation).
+
+partial fun runDirectOnce(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  build: &BuildConfig,
+  launch: &LaunchConfig,
+  graceMilliseconds: U64,
+  clock: &mut Clock,
+  network: &mut Net
+): U8 {
+  discardU64(network.trapSignals())
+  val poller = network.poller()
+  logErr(hostStdio, "[hot-reload] direct mode (hot-reload disabled): building ${build.entry}")
+  val buildResult = compileTarget(hostProc, hostFs, build, clock, network, poller)
+  if (!buildResult.succeeded) {
+    logErr(hostStdio, "[hot-reload] build failed (${buildResult.elapsedMilliseconds}ms):")
+    if (buildResult.output.len > 0u64) { logErr(hostStdio, buildResult.output) }
+    discardU64(network.close(poller))
+    return if (buildResult.exitCode == 0u32) { 1u8 } else { buildResult.exitCode.truncU8() }
+  }
+  logErr(
+    hostStdio,
+    "[hot-reload] built in ${buildResult.elapsedMilliseconds}ms -> ${build.outputBinary}"
+  )
+
+  // Direct foreground run stays in the host's process group so interactive TTY reads never SIGTTIN.
+  val encodedArguments = encodeAppArgv(launch)
+  val processHandle = hostProc.procSpawn(b"", encodedArguments, HR_SPAWN_INHERIT)
+  if (processHandle == 0u64) {
+    val errorMessage =
+      formatLastSpawnError(hostProc, "[hot-reload] failed to spawn ${launch.outputBinary}")
+    logErr(hostStdio, errorMessage)
+    discardU64(network.close(poller))
+    return 127u8
+  }
+  val waitStatus =
+    procWaitTimeout(hostProc, processHandle, HR_WAIT_FOREVER, clock, network, poller)
+  if (waitStatus == HR_TIMEOUT && network.stopped() != 0u64) {
+    discardU64(procStop(hostProc, processHandle, graceMilliseconds, clock, network, poller))
+  }
+  val rawStatus = hostProc.procStatus(processHandle)
+  discardU64(hostProc.procFree(processHandle))
+  discardU64(network.close(poller))
+  val exitStatus = decodeExitStatus(rawStatus)
+  if (exitStatus == null) { return 1u8 }
+  if (exitStatus.signaled) { return (128u32 +% exitStatus.code).truncU8() }
+  exitStatus.code.truncU8()
+}

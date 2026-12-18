@@ -1,0 +1,13 @@
+[package]
+name = "hr_worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+
+[lib]
+name = "hr_worker"
+crate-type = ["staticlib"]
+
+[dependencies]

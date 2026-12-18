@@ -1,0 +1,198 @@
+package hot_reload
+
+import std.strings.*
+import self.protocol.{MIN_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD}
+
+// Bounded newline framing for host commands read from stdin.
+
+// Framing overhead for `call <payload>\r` (5 bytes for "call " + 1 byte for optional '\r').
+internal const WORKER_CLI_CMD_OVERHEAD: U64 = 6u64
+
+fun stdinLineLimitForPayload(maximumPayload: U32): U64 =
+  maximumPayload.toU64() + WORKER_CLI_CMD_OVERHEAD
+
+data StdinLineBuffer(
+  val buffer: Bytes,
+  val discarding: Bool,
+  val maximumLineBytes: U64
+)
+
+fun stdinLineBuffer(maximumLineBytes: U64 = 1_048_576u64): StdinLineBuffer =
+  StdinLineBuffer(Bytes(), false, maximumLineBytes)
+
+// Feed a raw stdin chunk into the line buffer, appending each completed line (without `\n`)
+// to `outputLines`. Returns `true` if one or more oversized lines exceeded `maximumLineBytes` and
+// were discarded.
+fun StdinLineBuffer.feed(&mut this, chunk: &Bytes, outputLines: &mut StringList): Bool {
+  var buffer = this.buffer.share()
+  var discarding = this.discarding
+  val maximumBytes = this.maximumLineBytes
+  this = this.copy(buffer = Bytes())
+
+  var overflowed = false
+  var position = 0u64
+
+  while (position < chunk.len) decreases (chunk.len - position) {
+    val newlineIndex = chunk.findByte(10u8, position)
+    val hasNewline = newlineIndex < chunk.len
+    val segmentLength = newlineIndex - position
+
+    if (discarding) {
+      if (hasNewline) {
+        discarding = false
+        position = newlineIndex + 1u64
+      } else {
+        position = chunk.len
+      }
+    } else if (segmentLength > maximumBytes || buffer.len > maximumBytes - segmentLength) {
+      buffer.clear()
+      overflowed = true
+      if (hasNewline) {
+        discarding = false
+        position = newlineIndex + 1u64
+      } else {
+        discarding = true
+        position = chunk.len
+      }
+    } else {
+      if (segmentLength > 0u64) {
+        buffer.append(chunk.sub(position, segmentLength))
+      }
+      if (hasNewline) {
+        outputLines.add(fromUtf8Lossy(buffer))
+        buffer.clear()
+        position = newlineIndex + 1u64
+      } else {
+        position = chunk.len
+      }
+    }
+  }
+
+  this = this.copy(buffer = buffer, discarding = discarding)
+  overflowed
+}
+
+// Flush any trailing unterminated line at EOF. Oversized lines currently being discarded
+// are dropped instead of flushed.
+fun StdinLineBuffer.finishEof(&mut this): String? {
+  if (this.discarding || this.buffer.len == 0u64) {
+    this = this.copy(buffer = Bytes(), discarding = false)
+    return null
+  }
+  val trailing = fromUtf8Lossy(this.buffer)
+  this = this.copy(buffer = Bytes(), discarding = false)
+  trailing
+}
+
+test "runner StdinLineBuffer handles multi-line chunks, split lines, and EOF trailing line" {
+  var lineBuffer = stdinLineBuffer(16u64)
+  var lines = stringList()
+
+  // Multi-line chunk with trailing partial line
+  checkEq(lineBuffer.feed(b"status\ncall hi\nqu", lines), false)
+  checkEq(lines.size(), 2u64)
+  checkEq(lines.at(0u64), "status")
+  checkEq(lines.at(1u64), "call hi")
+
+  // Complete the split line and start another unterminated line
+  var secondLines = stringList()
+  checkEq(lineBuffer.feed(b"it\ncall tail", secondLines), false)
+  checkEq(secondLines.size(), 1u64)
+  checkEq(secondLines.at(0u64), "quit")
+
+  // EOF flushes the trailing unterminated line and clears buffer
+  val firstEof = lineBuffer.finishEof()
+  val firstEofString = if (firstEof != null) { firstEof.share() } else { "<null>" }
+  checkEq(firstEofString, "call tail")
+  val secondEof = lineBuffer.finishEof()
+  check(if (secondEof == null) { true } else { false })
+}
+
+test "runner StdinLineBuffer discards oversized line up to newline and preserves next line" {
+  var lineBuffer = stdinLineBuffer(5u64)
+  var lines = stringList()
+
+  // Exact limit (5 bytes) succeeds without overflow
+  checkEq(lineBuffer.feed(b"12345\n", lines), false)
+  checkEq(lines.size(), 1u64)
+  checkEq(lines.at(0u64), "12345")
+
+  // Oversized line (6 bytes) + valid next line in the same chunk
+  var secondLines = stringList()
+  checkEq(lineBuffer.feed(b"123456\nok\n", secondLines), true)
+  checkEq(lineBuffer.discarding, false)
+  checkEq(secondLines.size(), 1u64)
+  checkEq(secondLines.at(0u64), "ok")
+
+  // Cumulative overflow across two chunks recovers at newline in second chunk
+  var thirdLines = stringList()
+  checkEq(lineBuffer.feed(b"abc", thirdLines), false)
+  checkEq(thirdLines.size(), 0u64)
+  checkEq(lineBuffer.feed(b"def\ngood\n", thirdLines), true)
+  checkEq(lineBuffer.discarding, false)
+  checkEq(thirdLines.size(), 1u64)
+  checkEq(thirdLines.at(0u64), "good")
+}
+
+test "runner StdinLineBuffer recovers multi-chunk oversized lines and drops them at EOF" {
+  var lineBuffer = stdinLineBuffer(4u64)
+  var lines = stringList()
+
+  // Chunk 1 triggers overflow without newline -> enters discarding state
+  checkEq(lineBuffer.feed(b"12345", lines), true)
+  checkEq(lineBuffer.discarding, true)
+  checkEq(lines.size(), 0u64)
+
+  // Chunk 2 continues discarding without duplicate overflow warning
+  checkEq(lineBuffer.feed(b"67890", lines), false)
+  checkEq(lineBuffer.discarding, true)
+  checkEq(lines.size(), 0u64)
+
+  // Chunk 3 terminates oversized line, preserves following complete and trailing lines
+  checkEq(lineBuffer.feed(b"xy\nok\nend", lines), false)
+  checkEq(lineBuffer.discarding, false)
+  checkEq(lines.size(), 1u64)
+  checkEq(lines.at(0u64), "ok")
+  val eofTrailing = lineBuffer.finishEof()
+  val eofTrailingString = if (eofTrailing != null) { eofTrailing.share() } else { "<null>" }
+  checkEq(eofTrailingString, "end")
+
+  // EOF while discarding an oversized unterminated line drops it completely
+  var secondLineBuffer = stdinLineBuffer(4u64)
+  var secondLines = stringList()
+  checkEq(secondLineBuffer.feed(b"abcdef", secondLines), true)
+  checkEq(secondLineBuffer.discarding, true)
+  val eofDiscarded = secondLineBuffer.finishEof()
+  check(if (eofDiscarded == null) { true } else { false })
+  checkEq(secondLineBuffer.discarding, false)
+  checkEq(secondLineBuffer.buffer.len, 0u64)
+}
+
+test "runner stdinLineLimitForPayload aligns line capacity with maximumPayload plus command overhead" {
+  checkEq(stdinLineLimitForPayload(MIN_FRAME_PAYLOAD), 70u64)
+  checkEq(
+    stdinLineLimitForPayload(MAX_FRAME_PAYLOAD),
+    MAX_FRAME_PAYLOAD.toU64() + WORKER_CLI_CMD_OVERHEAD
+  )
+
+  // A `call <64-byte payload>\r\n` line fits exactly within the aligned limit
+  var lineBuffer = stdinLineBuffer(stdinLineLimitForPayload(MIN_FRAME_PAYLOAD))
+  var line = Bytes()
+  line.append(b"call ")
+  for (i in 0u64 until 64u64) { line.push(97u8) }
+  line.push(13u8)
+  line.push(10u8)
+  var firstOutput = stringList()
+  checkEq(lineBuffer.feed(line, firstOutput), false)
+  checkEq(firstOutput.size(), 1u64)
+
+  // One extra byte triggers overflow rather than silently truncating
+  var tooLong = Bytes()
+  tooLong.append(b"call ")
+  for (i in 0u64 until 65u64) { tooLong.push(97u8) }
+  tooLong.push(13u8)
+  tooLong.push(10u8)
+  var secondOutput = stringList()
+  checkEq(lineBuffer.feed(tooLong, secondOutput), true)
+  checkEq(secondOutput.size(), 0u64)
+}

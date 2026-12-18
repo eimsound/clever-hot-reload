@@ -1,0 +1,13 @@
+package hot_reload
+
+// Single Source of Truth for native bridge status sentinels (`native/src/stdio.rs`, `native/src/sys.rs`).
+//
+// Kept in a zero-dependency, capability-free leaf module so both host modules (`self.proc`)
+// and minimal worker binaries (`self.worker`, which must not import `self.proc`) share the exact
+// same sentinel values without duplication.
+
+const HR_ERR: U64 = 18446744073709551615u64
+const HR_TIMEOUT: U64 = 18446744073709551614u64
+const HR_BROKEN: U64 = 18446744073709551613u64
+const HR_TRUNC: U64 = 18446744073709551612u64
+const HR_INTR: U64 = 18446744073709551611u64

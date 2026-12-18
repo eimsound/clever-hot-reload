@@ -1,0 +1,49 @@
+package hot_reload
+
+import self.proc.{HrHostStdio, discardU64}
+
+// Unbuffered host logging and `--worker` stdout line escaping.
+
+fun logErr(hostStdio: &mut HrHostStdio, message: &String) {
+  var line = Bytes.withCapacity(message.len + 1u64)
+  line.append(message.utf8)
+  line.push(10u8)
+  discardU64(hostStdio.stderrWrite(line))
+}
+
+fun logOut(hostStdio: &mut HrHostStdio, message: &String) {
+  var line = Bytes.withCapacity(message.len + 1u64)
+  line.append(message.utf8)
+  line.push(10u8)
+  discardU64(hostStdio.stdoutWrite(line))
+}
+
+// Escape backslashes, newlines, and carriage returns so `--worker` stdout remains strictly
+// one record per line even for multi-line compiler errors or payloads.
+fun escapeProtoLine(text: &String): String {
+  val inputBytes = text.utf8
+  var output = Bytes.withCapacity(inputBytes.len)
+  for (i in 0u64 until inputBytes.len) {
+    val currentByte = inputBytes[i]
+    if (currentByte == 92u8) {
+      output.push(92u8)
+      output.push(92u8)
+    } else if (currentByte == 10u8) {
+      output.push(92u8)
+      output.push(110u8)
+    } else if (currentByte == 13u8) {
+      output.push(92u8)
+      output.push(114u8)
+    } else {
+      output.push(currentByte)
+    }
+  }
+  String(output)
+}
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+test "runner escapeProtoLine escapes newlines, carriage returns, and backslashes" {
+  checkEq(escapeProtoLine("hello"), "hello")
+  checkEq(escapeProtoLine("a\nb\rc\\d"), "a\\nb\\rc\\\\d")
+}

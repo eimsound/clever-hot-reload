@@ -1,0 +1,893 @@
+package hot_reload
+
+import std.strings.fromUtf8Lossy
+import self.proc.*
+import self.protocol.*
+
+// Stateful Worker mode (`WorkerHost`): composable Worker lifecycle decoupled from compilation
+// and CLI logging. Callers drive compilation and logging externally while `WorkerHost` manages
+// state snapshots (`saveStateNow`), binary reload (`reloadBinary` / `spawnAndHydrate`), live
+// stderr forwarding, tail-buffered crash/trap diagnostics, and runtime fault isolation.
+
+@derive(Eq, Show)
+enum HostCallResult {
+  Ok(val payload: Bytes),
+  WorkerErr(val message: String),
+  Crashed(val status: ExitStatus, val standardErrorText: String),
+  TimedOut(val standardErrorText: String),
+  NotRunning(val reason: String)
+}
+
+@derive(Eq, Show)
+data SavedSnapshot(val bytes: Bytes, val generation: U64)
+
+@derive(Eq, Show)
+enum HostPhase {
+  Stopped,
+  Running(val handle: U64),
+  BuildFailed(val output: String),
+  Crashed(val status: ExitStatus),
+  TimedOut,
+  SpawnFailed(val reason: String)
+}
+
+@derive(Eq, Show)
+enum LoadStateOutcome {
+  NoSavedState,
+  Restored(
+    val bytes: U64,
+    val fromGeneration: U64,
+    val staleFromPreviousGeneration: Bool,
+    val previousGeneration: U64
+  ),
+  ResetFreshAfterError(val message: String)
+}
+
+@derive(Eq, Show)
+data ReloadReport(
+  val generation: U64,
+  val pid: U64,
+  val stateBytes: U64,
+  val loadOutcome: LoadStateOutcome
+)
+
+@derive(Eq, Show)
+data WorkerHostStatus(
+  val generation: U64,
+  val running: Bool,
+  val pid: U64,
+  val hasSavedState: Bool,
+  val savedStateBytes: U64,
+  val savedStateGeneration: U64
+)
+
+data WorkerHost(
+  val phase: HostPhase,
+  val generation: U64,
+  val callTimeoutMilliseconds: U64,
+  val graceMilliseconds: U64,
+  val maximumPayload: U32,
+  val sessionMaximumPayload: U32,
+  val freshOnLoadError: Bool,
+  val savedState: SavedSnapshot?
+)
+
+fun workerHost(
+  callTimeoutMilliseconds: U64 = 5000u64,
+  graceMilliseconds: U64 = 1500u64,
+  maximumPayload: U32? = null,
+  freshOnLoadError: Bool = false
+): WorkerHost {
+  val effectiveMaximumPayload = maximumPayload ?: MAX_FRAME_PAYLOAD
+  WorkerHost(
+    HostPhase.Stopped,
+    0u64,
+    callTimeoutMilliseconds,
+    graceMilliseconds,
+    effectiveMaximumPayload,
+    effectiveMaximumPayload,
+    freshOnLoadError,
+    null
+  )
+}
+
+fun WorkerHost.activeMaximumPayload(&this): U32 = this.sessionMaximumPayload
+
+private fun phaseHandle(phase: &HostPhase): U64? =
+  when (phase) {
+    is HostPhase.Running -> phase.handle
+    else -> null
+  }
+
+private fun runningHandle(host: &WorkerHost): U64? = phaseHandle(host.phase)
+
+fun WorkerHost.isRunning(&this): Bool = runningHandle(this) != null
+
+// Return the active Worker process handle, or `null` when no Worker is running.
+fun WorkerHost.currentHandle(&this): U64? = runningHandle(this)
+
+private fun statusFromParts(
+  generation: U64,
+  running: Bool,
+  pid: U64,
+  snapshot: &SavedSnapshot?
+): WorkerHostStatus =
+  when (snapshot) {
+    is Some -> WorkerHostStatus(
+      generation,
+      running,
+      pid,
+      true,
+      snapshot.value.bytes.len,
+      snapshot.value.generation
+    )
+    null -> WorkerHostStatus(generation, running, pid, false, 0u64, 0u64)
+  }
+
+fun WorkerHost.status(&this, hostProc: &mut HrHostProc): WorkerHostStatus {
+  val processHandle = runningHandle(this)
+  val running = processHandle != null
+  val pid = if (processHandle != null) { hostProc.procPid(processHandle) } else { 0u64 }
+  statusFromParts(this.generation, running, pid, this.savedState)
+}
+
+private fun phaseNotRunningReason(phase: &HostPhase): String =
+  when (phase) {
+    HostPhase.Stopped -> "worker is not running"
+    is HostPhase.Running -> "worker is running"
+    is HostPhase.BuildFailed -> "worker unavailable (last build failed)"
+    is HostPhase.Crashed ->
+      "worker is not running (worker crashed (${formatExitStatus(phase.status)}))"
+    HostPhase.TimedOut -> "worker is not running (worker timed out)"
+    is HostPhase.SpawnFailed -> "worker is not running (${phase.reason})"
+  }
+
+fun WorkerHost.notRunningReason(&this): String = phaseNotRunningReason(this.phase)
+
+private fun cloneHostPhase(phase: &HostPhase): HostPhase =
+  when (phase) {
+    HostPhase.Stopped -> HostPhase.Stopped
+    is HostPhase.Running -> HostPhase.Running(phase.handle)
+    is HostPhase.BuildFailed -> HostPhase.BuildFailed(phase.output.share())
+    is HostPhase.Crashed -> HostPhase.Crashed(ExitStatus(phase.status.signaled, phase.status.code))
+    HostPhase.TimedOut -> HostPhase.TimedOut
+    is HostPhase.SpawnFailed -> HostPhase.SpawnFailed(phase.reason.share())
+  }
+
+private fun cloneSavedSnapshot(snapshot: &SavedSnapshot?): SavedSnapshot? =
+  when (snapshot) {
+    is Some -> Some(SavedSnapshot(snapshot.value.bytes.share(), snapshot.value.generation))
+    null -> null
+  }
+
+private fun setHostPhase(host: &mut WorkerHost, nextPhase: HostPhase) {
+  val snapshot = cloneSavedSnapshot(host.savedState)
+  host = host.copy(phase = nextPhase, savedState = snapshot)
+}
+
+// Notify the host that an external compilation attempt failed.
+// If a Worker is currently running, it stays alive and serving requests; otherwise the host
+// transitions to `HostPhase.BuildFailed`.
+fun WorkerHost.recordBuildFailure(&mut this, output: &String) {
+  if (!this.isRunning()) {
+    setHostPhase(this, HostPhase.BuildFailed(output.share()))
+  }
+}
+
+private fun recordHostTimeout(host: &mut WorkerHost) {
+  setHostPhase(host, HostPhase.TimedOut)
+}
+
+private fun recordHostCrash(host: &mut WorkerHost, status: &ExitStatus) {
+  setHostPhase(host, HostPhase.Crashed(ExitStatus(status.signaled, status.code)))
+}
+
+private fun setSessionMaximumPayload(host: &mut WorkerHost, nextMaximumPayload: U32) {
+  val clonedPhase = cloneHostPhase(host.phase)
+  val snapshot = cloneSavedSnapshot(host.savedState)
+  host = host.copy(
+    phase = clonedPhase,
+    sessionMaximumPayload = nextMaximumPayload,
+    savedState = snapshot
+  )
+}
+
+internal fun validateHelloHandshakeResponse(
+  responsePayload: &Bytes,
+  configuredMaximumPayload: U32
+): Result<U32, String> {
+  if (responsePayload.len >= 4u64) {
+    val peerVersion = decodeHelloVersion(responsePayload) ?: PROTOCOL_VERSION
+    if (peerVersion != PROTOCOL_VERSION) {
+      return Err(
+        "worker protocol version mismatch: got $peerVersion, expected $PROTOCOL_VERSION"
+      )
+    }
+  }
+  val negotiatedOption = decodeHelloMaxPayload(responsePayload)
+  when (negotiatedOption) {
+    is Some -> {
+      val negotiated = negotiatedOption.value
+      if (negotiated < MIN_FRAME_PAYLOAD || negotiated > configuredMaximumPayload) {
+        return Err(
+          "worker negotiated invalid max payload $negotiated (expected ${MIN_FRAME_PAYLOAD}..=${configuredMaximumPayload})"
+        )
+      }
+      Ok(negotiated)
+    }
+    null -> {
+      if (configuredMaximumPayload > MAX_FRAME_PAYLOAD) {
+        return Err(
+          "legacy 4-byte worker does not support HELLO max-payload negotiation (requested $configuredMaximumPayload > default $MAX_FRAME_PAYLOAD); rebuild worker with current hot_reload or set --max-payload <= $MAX_FRAME_PAYLOAD"
+        )
+      }
+      Ok(configuredMaximumPayload)
+    }
+  }
+}
+
+private fun recordHostStopped(host: &mut WorkerHost) {
+  val snapshot = cloneSavedSnapshot(host.savedState)
+  val configuredMaximumPayload = host.maximumPayload
+  host = host.copy(
+    phase = HostPhase.Stopped,
+    sessionMaximumPayload = configuredMaximumPayload,
+    savedState = snapshot
+  )
+}
+
+private fun recordHostRunning(host: &mut WorkerHost, handle: U64, nextGeneration: U64) {
+  val snapshot = cloneSavedSnapshot(host.savedState)
+  host = host.copy(
+    phase = HostPhase.Running(handle),
+    generation = nextGeneration,
+    savedState = snapshot
+  )
+}
+
+fun WorkerHost.resetSavedState(&mut this) {
+  val clonedPhase = cloneHostPhase(this.phase)
+  this = this.copy(phase = clonedPhase, savedState = null)
+}
+
+// Forward any idle Worker stderr logs to host stderr so pipes never fill between calls.
+partial fun WorkerHost.drainStderr(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio
+) {
+  val processHandle = runningHandle(this) ?: return
+  val mask = hostProc.pipePollOutErr(processHandle, 0u64)
+  if (mask == HR_ERR || mask == HR_INTR || (mask & 2u64) == 0u64) { return }
+  var sink = Bytes()
+  pipeDrainStderrTail(hostProc, hostStdio, processHandle, sink, 4096u64, true)
+}
+
+private const WORKER_ERR_TAIL_CAP: U64 = 65536u64
+
+private partial fun collectCrashReport(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  handle: U64,
+  graceMilliseconds: U64,
+  standardErrorTail: &mut Buf<U8>,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): (ExitStatus, String) {
+  pipeDrainStderrTail(hostProc, hostStdio, handle, standardErrorTail, WORKER_ERR_TAIL_CAP, true)
+  val waitStatus = procWaitTimeout(hostProc, handle, 500u64, clock, network, poller)
+  if (waitStatus != 0u64) {
+    discardU64(procStop(hostProc, handle, graceMilliseconds, clock, network, poller))
+  }
+  pipeDrainTailUntilEof(
+    hostProc,
+    hostStdio,
+    handle,
+    HR_PIPE_STDERR,
+    200u64,
+    standardErrorTail,
+    WORKER_ERR_TAIL_CAP,
+    true
+  )
+  val rawStatus = hostProc.procStatus(handle)
+  discardU64(hostProc.procFree(handle))
+  val exitStatus = decodeExitStatus(rawStatus) ?: ExitStatus(false, 1u32)
+  (exitStatus, fromUtf8Lossy(standardErrorTail))
+}
+
+internal fun formatRequestEncodeError(
+  error: &FrameDecodeError,
+  payloadLength: U64,
+  sessionMaximumPayload: U32
+): String =
+  when (error) {
+    is FrameDecodeError.PayloadTooLarge ->
+      "request payload too large ($payloadLength > $sessionMaximumPayload)"
+    else -> "failed to encode request frame"
+  }
+
+// Send one protocol request frame to the active Worker and await its response frame.
+// Concurrently drains/forwards stderr and enforces a total frame deadline.
+// Never crashes the host: traps, broken pipes, and timeouts are returned as `HostCallResult`.
+partial fun WorkerHost.request(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  opcode: FrameOp,
+  payload: &Bytes,
+  timeoutMilliseconds: U64,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): HostCallResult {
+  val processHandle =
+    runningHandle(this) ?: return HostCallResult.NotRunning(this.notRunningReason())
+
+  val startMilliseconds = nowMillis(clock)
+  val deadlineMilliseconds = computeDeadlineMs(startMilliseconds, timeoutMilliseconds)
+
+  var standardErrorTail = Bytes()
+  pipeDrainStderrTail(
+    hostProc,
+    hostStdio,
+    processHandle,
+    standardErrorTail,
+    WORKER_ERR_TAIL_CAP,
+    true
+  )
+
+  val wireResult = encodeFrame(opcode, payload, this.sessionMaximumPayload)
+  val writeStatus =
+    when (wireResult) {
+      is Err ->
+        return HostCallResult.WorkerErr(
+          formatRequestEncodeError(wireResult.error, payload.len, this.sessionMaximumPayload)
+        )
+      is Ok -> pipeWriteAll(hostProc, processHandle, wireResult.value, timeoutMilliseconds, clock)
+    }
+
+  if (writeStatus == HR_TIMEOUT) {
+    pipeDrainStderrTail(
+      hostProc,
+      hostStdio,
+      processHandle,
+      standardErrorTail,
+      WORKER_ERR_TAIL_CAP,
+      true
+    )
+    discardU64(procStop(hostProc, processHandle, this.graceMilliseconds, clock, network, poller))
+    pipeDrainTailUntilEof(
+      hostProc,
+      hostStdio,
+      processHandle,
+      HR_PIPE_STDERR,
+      100u64,
+      standardErrorTail,
+      WORKER_ERR_TAIL_CAP,
+      true
+    )
+    discardU64(hostProc.procFree(processHandle))
+    recordHostTimeout(this)
+    return HostCallResult.TimedOut(fromUtf8Lossy(standardErrorTail))
+  }
+  if (writeStatus == HR_BROKEN || writeStatus == HR_ERR) {
+    val (exitStatus, standardErrorText) = collectCrashReport(
+      hostProc,
+      hostStdio,
+      processHandle,
+      this.graceMilliseconds,
+      standardErrorTail,
+      clock,
+      network,
+      poller
+    )
+    recordHostCrash(this, exitStatus)
+    return HostCallResult.Crashed(exitStatus, standardErrorText)
+  }
+
+  // Read 5-byte response header while concurrently draining/forwarding stderr
+  var headerBuffer = Bytes.withCapacity(FRAME_HEADER_SIZE)
+  val headerRead = pipeReadExactWithStderr(
+    hostProc,
+    hostStdio,
+    processHandle,
+    FRAME_HEADER_SIZE,
+    deadlineMilliseconds,
+    clock,
+    headerBuffer,
+    standardErrorTail,
+    WORKER_ERR_TAIL_CAP,
+    true
+  )
+  if (headerRead == HR_TIMEOUT) {
+    pipeDrainStderrTail(
+      hostProc,
+      hostStdio,
+      processHandle,
+      standardErrorTail,
+      WORKER_ERR_TAIL_CAP,
+      true
+    )
+    discardU64(procStop(hostProc, processHandle, this.graceMilliseconds, clock, network, poller))
+    pipeDrainTailUntilEof(
+      hostProc,
+      hostStdio,
+      processHandle,
+      HR_PIPE_STDERR,
+      100u64,
+      standardErrorTail,
+      WORKER_ERR_TAIL_CAP,
+      true
+    )
+    discardU64(hostProc.procFree(processHandle))
+    recordHostTimeout(this)
+    return HostCallResult.TimedOut(fromUtf8Lossy(standardErrorTail))
+  }
+  if (headerRead != FRAME_HEADER_SIZE) {
+    val (exitStatus, standardErrorText) = collectCrashReport(
+      hostProc,
+      hostStdio,
+      processHandle,
+      this.graceMilliseconds,
+      standardErrorTail,
+      clock,
+      network,
+      poller
+    )
+    recordHostCrash(this, exitStatus)
+    return HostCallResult.Crashed(exitStatus, standardErrorText)
+  }
+
+  val headerResult = decodeHeader(headerBuffer, this.sessionMaximumPayload)
+  val header =
+    when (headerResult) {
+      is Ok -> headerResult.value
+      is Err -> {
+        val (exitStatus, standardErrorText) = collectCrashReport(
+          hostProc,
+          hostStdio,
+          processHandle,
+          this.graceMilliseconds,
+          standardErrorTail,
+          clock,
+          network,
+          poller
+        )
+        recordHostCrash(this, exitStatus)
+        return HostCallResult.Crashed(
+          exitStatus,
+          "invalid worker response header\n$standardErrorText"
+        )
+      }
+    }
+
+  if (!isResponseOp(header.opcode)) {
+    val (exitStatus, standardErrorText) = collectCrashReport(
+      hostProc,
+      hostStdio,
+      processHandle,
+      this.graceMilliseconds,
+      standardErrorTail,
+      clock,
+      network,
+      poller
+    )
+    recordHostCrash(this, exitStatus)
+    return HostCallResult.Crashed(
+      exitStatus,
+      "protocol violation: worker sent non-response op ${opName(header.opcode)}\n$standardErrorText"
+    )
+  }
+
+  var responsePayload = Bytes.withCapacity(header.payloadLength.toU64())
+  if (header.payloadLength > 0u32) {
+    val payloadRead = pipeReadExactWithStderr(
+      hostProc,
+      hostStdio,
+      processHandle,
+      header.payloadLength.toU64(),
+      deadlineMilliseconds,
+      clock,
+      responsePayload,
+      standardErrorTail,
+      WORKER_ERR_TAIL_CAP,
+      true
+    )
+    if (payloadRead == HR_TIMEOUT) {
+      pipeDrainStderrTail(
+        hostProc,
+        hostStdio,
+        processHandle,
+        standardErrorTail,
+        WORKER_ERR_TAIL_CAP,
+        true
+      )
+      discardU64(procStop(
+        hostProc,
+        processHandle,
+        this.graceMilliseconds,
+        clock,
+        network,
+        poller
+      ))
+      pipeDrainTailUntilEof(
+        hostProc,
+        hostStdio,
+        processHandle,
+        HR_PIPE_STDERR,
+        100u64,
+        standardErrorTail,
+        WORKER_ERR_TAIL_CAP,
+        true
+      )
+      discardU64(hostProc.procFree(processHandle))
+      recordHostTimeout(this)
+      return HostCallResult.TimedOut(fromUtf8Lossy(standardErrorTail))
+    }
+    if (payloadRead != header.payloadLength.toU64()) {
+      val (exitStatus, standardErrorText) = collectCrashReport(
+        hostProc,
+        hostStdio,
+        processHandle,
+        this.graceMilliseconds,
+        standardErrorTail,
+        clock,
+        network,
+        poller
+      )
+      recordHostCrash(this, exitStatus)
+      return HostCallResult.Crashed(exitStatus, standardErrorText)
+    }
+  }
+
+  // Forward any trailing stderr written right as the response completed
+  pipeDrainStderrTail(
+    hostProc,
+    hostStdio,
+    processHandle,
+    standardErrorTail,
+    WORKER_ERR_TAIL_CAP,
+    true
+  )
+
+  if (header.opcode == FrameOp.Ok) {
+    return HostCallResult.Ok(responsePayload)
+  }
+  HostCallResult.WorkerErr(fromUtf8Lossy(responsePayload))
+}
+
+partial fun WorkerHost.call(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  payload: &Bytes,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): HostCallResult =
+  this.request(
+    hostProc,
+    hostStdio,
+    FrameOp.Call,
+    payload,
+    this.callTimeoutMilliseconds,
+    clock,
+    network,
+    poller
+  )
+
+partial fun WorkerHost.saveStateNow(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): HostCallResult {
+  val result = this.request(
+    hostProc,
+    hostStdio,
+    FrameOp.SaveState,
+    Bytes(),
+    this.callTimeoutMilliseconds,
+    clock,
+    network,
+    poller
+  )
+  when (result) {
+    is HostCallResult.Ok -> {
+      val currentGeneration = this.generation
+      val clonedPhase = cloneHostPhase(this.phase)
+      this = this.copy(
+        phase = clonedPhase,
+        savedState = Some(SavedSnapshot(result.payload.share(), currentGeneration))
+      )
+    }
+    else -> {}
+  }
+  result
+}
+
+partial fun WorkerHost.stopCurrent(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+) {
+  if (!this.isRunning()) { return }
+  // Best-effort graceful shutdown frame before SIGTERM/SIGKILL
+  val _ =
+    this.request(hostProc, hostStdio, FrameOp.Shutdown, Bytes(), 500u64, clock, network, poller)
+  val processHandle = runningHandle(this)
+  if (processHandle != null) {
+    discardU64(procStop(hostProc, processHandle, this.graceMilliseconds, clock, network, poller))
+    discardU64(hostProc.procFree(processHandle))
+  }
+  recordHostStopped(this)
+}
+
+partial fun WorkerHost.spawnAndHydrate(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  launch: &LaunchConfig,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): Result<ReloadReport, String> {
+  val encodedArguments = encodeAppArgv(launch)
+  val processHandle =
+    hostProc.procSpawn(b"", encodedArguments, HR_SPAWN_PIPES | HR_SPAWN_NEW_PGROUP)
+  if (processHandle == 0u64) {
+    val reason = formatLastSpawnError(hostProc, "failed to spawn worker binary")
+    setHostPhase(this, HostPhase.SpawnFailed(reason.share()))
+    return Err("$reason: ${launch.outputBinary}")
+  }
+  setHostPhase(this, HostPhase.Running(processHandle))
+  setSessionMaximumPayload(this, this.maximumPayload)
+
+  // Handshake: HELLO + protocol version & max-payload negotiation
+  val helloResult = this.request(
+    hostProc,
+    hostStdio,
+    FrameOp.Hello,
+    encodeHelloPayloadWithMax(PROTOCOL_VERSION, this.maximumPayload),
+    this.callTimeoutMilliseconds,
+    clock,
+    network,
+    poller
+  )
+  when (helloResult) {
+    is HostCallResult.Ok -> {
+      val negotiatedResult =
+        validateHelloHandshakeResponse(helloResult.payload, this.maximumPayload)
+      when (negotiatedResult) {
+        is Ok -> setSessionMaximumPayload(this, negotiatedResult.value)
+        is Err -> {
+          this.stopCurrent(hostProc, hostStdio, clock, network, poller)
+          return Err(negotiatedResult.error.share())
+        }
+      }
+    }
+    is HostCallResult.WorkerErr -> {
+      this.stopCurrent(hostProc, hostStdio, clock, network, poller)
+      return Err("worker rejected HELLO: ${helloResult.message}")
+    }
+    is HostCallResult.Crashed -> {
+      return Err(
+        "worker crashed during HELLO (${formatExitStatus(helloResult.status)}): ${helloResult.standardErrorText}"
+      )
+    }
+    is HostCallResult.TimedOut -> {
+      return Err("worker timed out during HELLO: ${helloResult.standardErrorText}")
+    }
+    is HostCallResult.NotRunning -> {
+      return Err("worker failed to start: ${helloResult.reason}")
+    }
+  }
+
+  // Hydrate saved state if we have one from a previous generation
+  var loadOutcome = LoadStateOutcome.NoSavedState
+  var finalStateBytes = 0u64
+  val snapshotOption = cloneSavedSnapshot(this.savedState)
+  if (snapshotOption != null) {
+    val fromGeneration = snapshotOption.generation
+    val previousGeneration = this.generation
+    val staleFromPreviousGeneration =
+      fromGeneration != previousGeneration && previousGeneration > 0u64
+    val stateCopy = snapshotOption.bytes.share()
+    val stateLength = stateCopy.len
+    val loadResult = this.request(
+      hostProc,
+      hostStdio,
+      FrameOp.LoadState,
+      stateCopy,
+      this.callTimeoutMilliseconds,
+      clock,
+      network,
+      poller
+    )
+    when (loadResult) {
+      is HostCallResult.Ok -> {
+        loadOutcome = LoadStateOutcome.Restored(
+          stateLength,
+          fromGeneration,
+          staleFromPreviousGeneration,
+          previousGeneration
+        )
+        finalStateBytes = stateLength
+      }
+      is HostCallResult.WorkerErr -> {
+        if (this.freshOnLoadError) {
+          this.resetSavedState()
+          loadOutcome = LoadStateOutcome.ResetFreshAfterError(loadResult.message.share())
+          finalStateBytes = 0u64
+        } else {
+          this.stopCurrent(hostProc, hostStdio, clock, network, poller)
+          return Err(
+            "worker rejected LOAD_STATE: ${loadResult.message} (use `reset-state` or `--on-load-error=fresh` to start fresh)"
+          )
+        }
+      }
+      is HostCallResult.Crashed -> {
+        return Err(
+          "worker crashed during LOAD_STATE (${formatExitStatus(loadResult.status)}): ${loadResult.standardErrorText}"
+        )
+      }
+      is HostCallResult.TimedOut -> {
+        return Err("worker timed out during LOAD_STATE: ${loadResult.standardErrorText}")
+      }
+      is HostCallResult.NotRunning -> {
+        return Err("worker stopped during LOAD_STATE: ${loadResult.reason}")
+      }
+    }
+  }
+
+  val nextGeneration = this.generation +% 1u64
+  recordHostRunning(this, processHandle, nextGeneration)
+  val pid = hostProc.procPid(processHandle)
+  Ok(ReloadReport(nextGeneration, pid, finalStateBytes, loadOutcome))
+}
+
+// Terminate any currently running Worker binary (reclaiming all memory) and spawn + hydrate
+// the replacement binary described by `launch`. Compilation and logging stay external.
+partial fun WorkerHost.reloadBinary(
+  &mut this,
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  launch: &LaunchConfig,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): Result<ReloadReport, String> {
+  this.stopCurrent(hostProc, hostStdio, clock, network, poller)
+  this.spawnAndHydrate(hostProc, hostStdio, launch, clock, network, poller)
+}
+
+private fun isNoneHandle(value: U64?): Bool = value == null
+
+test "runner WorkerHost phase ADT reflects stop reason, build failure, and recovery" {
+  var host = workerHost()
+  check(!host.isRunning())
+  checkEq(host.notRunningReason(), "worker is not running")
+
+  // Initial build failure when stopped
+  check(isNoneHandle(host.currentHandle()))
+  host.recordBuildFailure("syntax error")
+  check(!host.isRunning())
+  check(isNoneHandle(host.currentHandle()))
+  checkEq(host.notRunningReason(), "worker unavailable (last build failed)")
+
+  // Recovery clears stale build error
+  recordHostRunning(host, 10u64, 1u64)
+  check(host.isRunning())
+  val liveHandle = host.currentHandle()
+  check(!isNoneHandle(liveHandle))
+  checkEq(liveHandle ?: 0u64, 10u64)
+  checkEq(host.generation, 1u64)
+
+  // Failed hot-reload while old worker stays alive, followed by runtime crash of old worker
+  host.recordBuildFailure("type mismatch")
+  check(host.isRunning())
+  recordHostCrash(host, ExitStatus(true, 11u32))
+  check(!host.isRunning())
+  checkEq(
+    host.notRunningReason(),
+    "worker is not running (worker crashed (killed by SIGSEGV (11)))"
+  )
+
+  // Subsequent failed hot-reload while stopped replaces old stop reason with build failure
+  host.recordBuildFailure("still broken")
+  check(!host.isRunning())
+  checkEq(host.notRunningReason(), "worker unavailable (last build failed)")
+
+  // Failed hot-reload while old worker stays alive, followed by runtime timeout
+  recordHostRunning(host, 11u64, 2u64)
+  host.recordBuildFailure("broken edit")
+  recordHostTimeout(host)
+  check(!host.isRunning())
+  checkEq(host.notRunningReason(), "worker is not running (worker timed out)")
+
+  // Spawn failure reason is surfaced cleanly
+  setHostPhase(host, HostPhase.SpawnFailed("failed to spawn worker binary (ENOENT)"))
+  checkEq(
+    host.notRunningReason(),
+    "worker is not running (failed to spawn worker binary (ENOENT))"
+  )
+
+  // Explicit stop returns to clean Stopped phase
+  recordHostStopped(host)
+  check(!host.isRunning())
+  checkEq(host.notRunningReason(), "worker is not running")
+
+  // SavedSnapshot ADT stores and clears saved state cleanly
+  val clonedPhase = cloneHostPhase(host.phase)
+  host = host.copy(phase = clonedPhase, savedState = Some(SavedSnapshot(b"abc", 2u64)))
+  val firstSnapshot = cloneSavedSnapshot(host.savedState)
+  check(if (firstSnapshot != null) { true } else { false })
+  host.resetSavedState()
+  val secondSnapshot = cloneSavedSnapshot(host.savedState)
+  check(if (secondSnapshot == null) { true } else { false })
+}
+
+private fun isHandshakeOk(result: &Result<U32, String>, expected: U32): Bool =
+  when (result) {
+    is Ok -> result.value == expected
+    is Err -> false
+  }
+
+test "runner validateHelloHandshakeResponse handles 8-byte negotiation, clamping, legacy 4-byte peers, and invalid limits" {
+  // Default workerHost starts at MAX_FRAME_PAYLOAD
+  val defaultHost = workerHost()
+  checkEq(defaultHost.maximumPayload, MAX_FRAME_PAYLOAD)
+  checkEq(defaultHost.activeMaximumPayload(), MAX_FRAME_PAYLOAD)
+
+  // 8-byte HELLO adopting requested > 16 MiB limit
+  val largeResponse = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 33_554_432u32)
+  val largeResult = validateHelloHandshakeResponse(largeResponse, 33_554_432u32)
+  check(isHandshakeOk(largeResult, 33_554_432u32))
+
+  // 8-byte HELLO adopting worker-clamped lower limit within [MIN_FRAME_PAYLOAD, configured]
+  val clampedResponse = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 256u32)
+  val clampedResult = validateHelloHandshakeResponse(clampedResponse, 1024u32)
+  check(isHandshakeOk(clampedResult, 256u32))
+
+  // Invalid negotiated limit < MIN_FRAME_PAYLOAD is rejected
+  val tooSmallResponse = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 63u32)
+  val tooSmallResult = validateHelloHandshakeResponse(tooSmallResponse, 1024u32)
+  check(tooSmallResult is Err)
+
+  // Invalid negotiated limit > configured maximumPayload is rejected
+  val tooLargeResponse = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 1025u32)
+  val tooLargeResult = validateHelloHandshakeResponse(tooLargeResponse, 1024u32)
+  check(tooLargeResult is Err)
+
+  // Legacy 4-byte worker is accepted when configured <= MAX_FRAME_PAYLOAD
+  val legacyResponse = encodeHelloPayload(PROTOCOL_VERSION)
+  val legacyOkResult = validateHelloHandshakeResponse(legacyResponse, 256u32)
+  check(isHandshakeOk(legacyOkResult, 256u32))
+  val legacyDefaultResult = validateHelloHandshakeResponse(legacyResponse, MAX_FRAME_PAYLOAD)
+  check(isHandshakeOk(legacyDefaultResult, MAX_FRAME_PAYLOAD))
+
+  // Legacy 4-byte worker is rejected when configured > MAX_FRAME_PAYLOAD
+  val legacyTooHighResult = validateHelloHandshakeResponse(legacyResponse, 33_554_432u32)
+  check(legacyTooHighResult is Err)
+
+  // Protocol version mismatch is rejected
+  val wrongVersionResponse = encodeHelloPayloadWithMax(99u32, 1024u32)
+  val wrongVersionResult = validateHelloHandshakeResponse(wrongVersionResponse, 1024u32)
+  check(wrongVersionResult is Err)
+
+  // Oversized request encode error surfaces exact payload length and active session limit
+  checkEq(
+    formatRequestEncodeError(FrameDecodeError.PayloadTooLarge(2048u32), 2048u64, 256u32),
+    "request payload too large (2048 > 256)"
+  )
+  checkEq(
+    formatRequestEncodeError(FrameDecodeError.TruncatedHeader, 16u64, 256u32),
+    "failed to encode request frame"
+  )
+}

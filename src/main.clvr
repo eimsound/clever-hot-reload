@@ -1,0 +1,1205 @@
+package hot_reload
+
+import std.strings.*
+import std.path.{pathJoin, pathParent, pathFileName, pathIsAbsolute, pathNormalize}
+import self.proc.*
+import self.protocol.*
+import self.runner.*
+import self.watcher.parseHotReloadDepPaths
+
+// CLI entrypoint for `clever-hot-reload`:
+//   clever-hot-reload [options] <entry.clvr | project-dir> [-- <app-args...>]
+
+const MAX_DEBOUNCE_MS: U64 = 3_600_000u64
+const MIN_POLL_MS: U64 = 10u64
+const MAX_POLL_MS: U64 = 3_600_000u64
+const MIN_TIMEOUT_MS: U64 = 100u64
+const MAX_TIMEOUT_MS: U64 = 86_400_000u64
+const MAX_GRACE_MS: U64 = 3_600_000u64
+
+private fun printUsage(hostStdio: &mut HrHostStdio) {
+  logErr(
+    hostStdio,
+    "clever-hot-reload - General-purpose hot reloader and stateful Worker host for Clever"
+  )
+  logErr(hostStdio, "")
+  logErr(hostStdio, "Usage:")
+  logErr(
+    hostStdio,
+    "  clever-hot-reload [options] [entry.clvr | project-dir] [-- <app-args...>]"
+  )
+  logErr(hostStdio, "")
+  logErr(
+    hostStdio,
+    "Options (value-taking long options accept `--option <value>` or `--option=value`):"
+  )
+  logErr(
+    hostStdio,
+    "  --worker                   Run in stateful Worker host mode (SAVE_STATE/LOAD_STATE)"
+  )
+  logErr(hostStdio, "  --no-hot-reload            Build once and run directly without watching")
+  logErr(hostStdio, "  --hot-reload[=true|false]  Enable or disable hot reload (default: true)")
+  logErr(
+    hostStdio,
+    "  -w, --watch <path>         Add extra directory/file to watch (repeatable)"
+  )
+  logErr(
+    hostStdio,
+    "  --link <file>              Pass staticlib/object to `clever c --link` (repeatable; auto-links libhr_worker.a in --worker)"
+  )
+  logErr(
+    hostStdio,
+    "  --caps <host>              Forward `--caps=host` to `clever c` (auto-on in --worker)"
+  )
+  logErr(
+    hostStdio,
+    "  --on-load-error <policy>   Policy when new Worker rejects LOAD_STATE: fail|fresh (default: fail)"
+  )
+  logErr(
+    hostStdio,
+    "  --max-payload <bytes>      Max protocol frame payload (default: ${MAX_FRAME_PAYLOAD}, range: ${MIN_FRAME_PAYLOAD}..=${MAX_NEGOTIATED_PAYLOAD})"
+  )
+  logErr(
+    hostStdio,
+    "  --debounce <ms>            Debounce window in ms (default: 150, range: 0..=3600000)"
+  )
+  logErr(
+    hostStdio,
+    "  --poll <ms>                Watch polling interval in ms (default: 50, range: 10..=3600000)"
+  )
+  logErr(
+    hostStdio,
+    "  --timeout <ms>             Worker RPC timeout in ms (default: 5000, range: 100..=86400000)"
+  )
+  logErr(
+    hostStdio,
+    "  --grace <ms>               Graceful SIGTERM wait before SIGKILL in ms (default: 1500, range: 0..=3600000)"
+  )
+  logErr(
+    hostStdio,
+    "  -o, --out <path>           Output executable path (default: <project>/.hot-reload/app)"
+  )
+  logErr(hostStdio, "  --build-cmd <cmd>          Custom shell command overriding `clever c ...`")
+  logErr(
+    hostStdio,
+    "  --clever <path>            Path to `clever` binary (default: CLEVER env or `clever`)"
+  )
+  logErr(hostStdio, "  --dev | --release | --asan Build profile passed to `clever c`")
+  logErr(hostStdio, "  -g                         Debug build flag passed to `clever c`")
+  logErr(
+    hostStdio,
+    "  --no-split-units           Disable `--split-units` incremental C units"
+  )
+  logErr(hostStdio, "  --version                  Show version")
+  logErr(hostStdio, "  -h, --help                 Show this help")
+}
+
+private fun parseStrictU64(text: &String): U64? {
+  val parsedResult = parseU64(text, 10u32)
+  when (parsedResult) {
+    is Ok -> parsedResult.value
+    is Err -> null
+  }
+}
+
+private fun parseBoundedU64(text: &String, minimumValue: U64, maximumValue: U64): U64? {
+  val parsed = parseStrictU64(text) ?: return null
+  if (parsed < minimumValue || parsed > maximumValue) {
+    return null
+  }
+  parsed
+}
+
+private data SplitLongOption(val key: String, val hasInline: Bool, val inlineValue: String)
+
+private fun splitLongOption(argument: &String): SplitLongOption {
+  if (!argument.startsWith("--") || argument.len <= 2u64) {
+    return SplitLongOption(argument.share(), false, "")
+  }
+  val argumentBytes = argument.utf8
+  val equalsIndex = argumentBytes.findByte(61u8, 2u64)
+  if (equalsIndex == 2u64 || equalsIndex >= argumentBytes.len) {
+    return SplitLongOption(argument.share(), false, "")
+  }
+  val key = argument.slice(0u64, equalsIndex) ?: ""
+  val inlineValue = argument.slice(equalsIndex + 1u64, argument.len) ?: ""
+  SplitLongOption(key, true, inlineValue)
+}
+
+private fun isBooleanFlagName(name: &String): Bool =
+  name == "--help" ||
+  name == "--version" ||
+  name == "--worker" ||
+  name == "--no-hot-reload" ||
+  name == "--no-split-units" ||
+  name == "--dev" ||
+  name == "--release" ||
+  name == "--asan"
+
+private data OptionValue(val found: Bool, val value: String, val nextIndex: U64)
+
+private fun takeOptionValue(
+  option: &SplitLongOption,
+  arguments: &StringList,
+  index: U64
+): OptionValue {
+  if (option.hasInline) {
+    return OptionValue(true, option.inlineValue.share(), index)
+  }
+  if (index >= arguments.size()) {
+    return OptionValue(false, "", index)
+  }
+  OptionValue(true, arguments.at(index), index + 1u64)
+}
+
+private data CliOptions(
+  val workerMode: Bool,
+  val hotReload: Bool,
+  val splitUnits: Bool,
+  val enableHostCapabilities: Bool,
+  val freshOnLoadError: Bool,
+  val debugFlag: Bool,
+  val profile: String,
+  val buildCommand: String,
+  val outputBinary: String,
+  val cleverBinary: String,
+  val debounceMilliseconds: U64,
+  val pollMilliseconds: U64,
+  val timeoutMilliseconds: U64,
+  val graceMilliseconds: U64,
+  val maximumPayload: U32,
+  val target: String,
+  val extraWatch: StringList,
+  val links: StringList,
+  val applicationArguments: StringList
+)
+
+private enum CliParseResult {
+  Run(val options: CliOptions),
+  ShowHelp,
+  ShowVersion,
+  Error(val message: String)
+}
+
+private fun parseCliArgs(arguments: &StringList, defaultCleverBinary: String): CliParseResult {
+  var workerMode = false
+  var hotReload = true
+  var splitUnits = true
+  var enableHostCapabilities = false
+  var freshOnLoadError = false
+  var debugFlag = false
+  var profile = ""
+  var buildCommand = ""
+  var outputBinary = ""
+  var cleverBinary = defaultCleverBinary
+  var debounceMilliseconds = 150u64
+  var pollMilliseconds = 50u64
+  var timeoutMilliseconds = 5000u64
+  var graceMilliseconds = 1500u64
+  var maximumPayload = MAX_FRAME_PAYLOAD
+  var target = ""
+  var extraWatch = stringList()
+  var links = stringList()
+  var applicationArguments = stringList()
+
+  val argumentCount = arguments.size()
+  var i = 0u64
+  var passthrough = false
+  while (i < argumentCount) decreases (argumentCount - i) {
+    val argument = arguments.at(i)
+    i = i + 1u64
+    if (passthrough) {
+      applicationArguments.add(argument)
+    } else if (argument == "--") {
+      passthrough = true
+    } else {
+      val option = splitLongOption(argument)
+      if (option.hasInline && isBooleanFlagName(option.key)) {
+        return CliParseResult.Error(
+          "clever-hot-reload: option `${option.key}` does not take a value"
+        )
+      } else if (argument == "-h" || argument == "--help") {
+        return CliParseResult.ShowHelp
+      } else if (argument == "--version") {
+        return CliParseResult.ShowVersion
+      } else if (argument == "--worker") {
+        workerMode = true
+        enableHostCapabilities = true
+      } else if (argument == "--no-hot-reload") {
+        hotReload = false
+      } else if (option.key == "--hot-reload") {
+        if (!option.hasInline) {
+          hotReload = true
+        } else if (option.inlineValue == "true") {
+          hotReload = true
+        } else if (option.inlineValue == "false") {
+          hotReload = false
+        } else {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --hot-reload value `${option.inlineValue}` (expected true or false)"
+          )
+        }
+      } else if (option.key == "--caps") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--caps` requires a value (expected host)"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value == "host") {
+          enableHostCapabilities = true
+        } else {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --caps value `${taken.value}` (expected host)"
+          )
+        }
+      } else if (option.key == "--on-load-error") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--on-load-error` requires a value (expected fail or fresh)"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value == "fresh") {
+          freshOnLoadError = true
+        } else if (taken.value == "fail") {
+          freshOnLoadError = false
+        } else {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --on-load-error value `${taken.value}` (expected fail or fresh)"
+          )
+        }
+      } else if (argument == "--no-split-units") {
+        splitUnits = false
+      } else if (argument == "-g") {
+        debugFlag = true
+      } else if (argument == "--dev") {
+        profile = "dev"
+      } else if (argument == "--release") {
+        profile = "release"
+      } else if (argument == "--asan") {
+        profile = "asan"
+      } else if (option.key == "-w" || option.key == "--watch") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `$argument` requires a path argument"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value.len == 0u64) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `${option.key}` requires a non-empty path argument"
+          )
+        }
+        extraWatch.add(taken.value.share())
+      } else if (option.key == "--link") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error("clever-hot-reload: option `--link` requires a file argument")
+        }
+        i = taken.nextIndex
+        if (taken.value.len == 0u64) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--link` requires a non-empty file argument"
+          )
+        }
+        links.add(taken.value.share())
+      } else if (option.key == "--debounce") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--debounce` requires a millisecond value"
+          )
+        }
+        i = taken.nextIndex
+        val parsed = parseBoundedU64(taken.value, 0u64, MAX_DEBOUNCE_MS)
+        if (parsed == null) {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --debounce value `${taken.value}` (expected 0..=${MAX_DEBOUNCE_MS})"
+          )
+        }
+        debounceMilliseconds = parsed
+      } else if (option.key == "--poll") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--poll` requires a millisecond value"
+          )
+        }
+        i = taken.nextIndex
+        val parsed = parseBoundedU64(taken.value, MIN_POLL_MS, MAX_POLL_MS)
+        if (parsed == null) {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --poll value `${taken.value}` (expected ${MIN_POLL_MS}..=${MAX_POLL_MS})"
+          )
+        }
+        pollMilliseconds = parsed
+      } else if (option.key == "--timeout") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--timeout` requires a millisecond value"
+          )
+        }
+        i = taken.nextIndex
+        val parsed = parseBoundedU64(taken.value, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        if (parsed == null) {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --timeout value `${taken.value}` (expected ${MIN_TIMEOUT_MS}..=${MAX_TIMEOUT_MS})"
+          )
+        }
+        timeoutMilliseconds = parsed
+      } else if (option.key == "--grace") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--grace` requires a millisecond value"
+          )
+        }
+        i = taken.nextIndex
+        val parsed = parseBoundedU64(taken.value, 0u64, MAX_GRACE_MS)
+        if (parsed == null) {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --grace value `${taken.value}` (expected 0..=${MAX_GRACE_MS})"
+          )
+        }
+        graceMilliseconds = parsed
+      } else if (option.key == "--max-payload") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--max-payload` requires a byte count"
+          )
+        }
+        i = taken.nextIndex
+        val parsed =
+          parseBoundedU64(taken.value, MIN_FRAME_PAYLOAD.toU64(), MAX_NEGOTIATED_PAYLOAD.toU64())
+        if (parsed == null) {
+          return CliParseResult.Error(
+            "clever-hot-reload: invalid --max-payload value `${taken.value}` (expected ${MIN_FRAME_PAYLOAD}..=${MAX_NEGOTIATED_PAYLOAD})"
+          )
+        }
+        maximumPayload = parsed.truncU32()
+      } else if (option.key == "-o" || option.key == "--out") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `$argument` requires an output path"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value.len == 0u64) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `${option.key}` requires a non-empty output path"
+          )
+        }
+        outputBinary = taken.value.share()
+      } else if (option.key == "--build-cmd") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--build-cmd` requires a command string"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value.len == 0u64) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--build-cmd` requires a non-empty command string"
+          )
+        }
+        buildCommand = taken.value.share()
+      } else if (option.key == "--clever") {
+        val taken = takeOptionValue(option, arguments, i)
+        if (!taken.found) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--clever` requires a binary path"
+          )
+        }
+        i = taken.nextIndex
+        if (taken.value.len == 0u64) {
+          return CliParseResult.Error(
+            "clever-hot-reload: option `--clever` requires a non-empty binary path"
+          )
+        }
+        cleverBinary = taken.value.share()
+      } else if (argument.startsWith("-")) {
+        return CliParseResult.Error(
+          "clever-hot-reload: unknown option `$argument` (run with --help)"
+        )
+      } else if (target.len == 0u64) {
+        target = argument
+      } else {
+        return CliParseResult.Error(
+          "clever-hot-reload: unexpected positional argument `$argument` (pass app arguments after `--`)"
+        )
+      }
+    }
+  }
+
+  if (workerMode && !hotReload) {
+    return CliParseResult.Error(
+      "clever-hot-reload: `--worker` cannot be combined with `--no-hot-reload`"
+    )
+  }
+
+  CliParseResult.Run(
+    CliOptions(
+      workerMode,
+      hotReload,
+      splitUnits,
+      enableHostCapabilities,
+      freshOnLoadError,
+      debugFlag,
+      profile,
+      buildCommand,
+      outputBinary,
+      cleverBinary,
+      debounceMilliseconds,
+      pollMilliseconds,
+      timeoutMilliseconds,
+      graceMilliseconds,
+      maximumPayload,
+      target,
+      extraWatch,
+      links,
+      applicationArguments
+    )
+  )
+}
+
+// Resolve a user-supplied target (file or directory) into canonical (entryFile, projectDirectory).
+// Canonicalizing first ensures relative file paths like `src/main.clvr` always discover the
+// parent `clever.toml` and transitive `[deps]`.
+private partial fun resolveTarget(hostFs: &mut HrHostFs, rawTarget: &String): (String, String) {
+  val raw = if (rawTarget.len == 0u64) { "." } else { rawTarget.share() }
+  val canonicalPath = osRealpath(hostFs, raw)
+  val target = if (canonicalPath != null) { canonicalPath } else { raw }
+
+  val kind = hostFs.fsPathType(target.utf8)
+  if (kind == HR_PATH_DIR) {
+    val sourceMain = pathJoin(target, "src/main.clvr")
+    if (hostFs.fsPathType(sourceMain.utf8) == HR_PATH_FILE) {
+      return (sourceMain, target)
+    }
+    val flatMain = pathJoin(target, "main.clvr")
+    if (hostFs.fsPathType(flatMain.utf8) == HR_PATH_FILE) {
+      return (flatMain, target)
+    }
+    return (sourceMain, target)
+  }
+
+  // Target is a file path: walk up parent directories all the way to `/` looking for `clever.toml`
+  val startDirectory = pathParent(target) ?: "."
+  var currentDirectory = if (startDirectory.len == 0u64) { "." } else { startDirectory }
+  var depth = 0u64
+  while (depth < 64u64) {
+    depth = depth + 1u64
+    val manifest = pathJoin(currentDirectory, "clever.toml")
+    if (hostFs.fsPathType(manifest.utf8) == HR_PATH_FILE) {
+      return (target, currentDirectory)
+    }
+    val parentOption = pathParent(currentDirectory)
+    val parent = parentOption ?: break
+    if (parent.len == 0u64 || parent == currentDirectory) { break }
+    currentDirectory = parent
+  }
+
+  val fallbackDirectory = pathParent(target) ?: "."
+  val cleanFallback = if (fallbackDirectory.len == 0u64) { "." } else { fallbackDirectory }
+  (target, cleanFallback)
+}
+
+// Normalize a raw output binary path against a canonical working directory so `-o ./sub/app`
+// or `-o ../out/app` matches canonical root-joined watcher paths even before `sub/` exists.
+private fun normalizeOutputAgainstBase(baseDirectory: &String, rawOutput: &String): String {
+  if (pathIsAbsolute(rawOutput)) {
+    return pathNormalize(rawOutput)
+  }
+  pathNormalize(pathJoin(baseDirectory, rawOutput))
+}
+
+// Canonicalize and normalize the output binary path so `-o app` (no slash) becomes `/abs/cwd/app`
+// instead of triggering a `$PATH` lookup during spawn, remains valid under `--build-cmd`
+// (cwd=projectDirectory), and matches watcher paths even when parent directories do not exist yet.
+private fun resolveOutPath(hostFs: &mut HrHostFs, rawOutput: &String): String {
+  if (pathIsAbsolute(rawOutput)) {
+    return canonicalizePathWithExistingAncestor(hostFs, pathNormalize(rawOutput))
+  }
+  val parent = pathParent(rawOutput)
+  val base = pathFileName(rawOutput)
+  val parentDirectory =
+    if (parent == null || parent.len == 0u64) { "." } else { parent }
+  val absoluteParent = osRealpath(hostFs, parentDirectory)
+  if (absoluteParent != null && base != null) {
+    return pathNormalize(pathJoin(absoluteParent, base))
+  }
+  val absoluteWorkingDirectory = osRealpath(hostFs, ".")
+  if (absoluteWorkingDirectory != null) {
+    val joinedAbsolute = normalizeOutputAgainstBase(absoluteWorkingDirectory, rawOutput)
+    return canonicalizePathWithExistingAncestor(hostFs, joinedAbsolute)
+  }
+  if (!rawOutput.startsWith("./")) { "./$rawOutput" } else { rawOutput.share() }
+}
+
+private fun argString(arguments: &Args, index: U64): String = fromUtf8Lossy(arguments.bytes(index))
+
+private fun cloneStringList(source: &StringList): StringList {
+  var output = stringList()
+  for (i in 0u64 until source.size()) {
+    output.add(source.at(i))
+  }
+  output
+}
+
+// Return whether `path` refers to a `libhr_worker.a` or `libhr_proc.a` staticlib
+// (boundary-checked: exact filename or preceded by `/`).
+internal fun isWorkerLinkLibPath(path: &String): Bool =
+  path == "libhr_worker.a" ||
+  path.endsWith("/libhr_worker.a") ||
+  path == "libhr_proc.a" ||
+  path.endsWith("/libhr_proc.a")
+
+// Return whether `existingLinks` already supplies `libhr_worker.a` or `libhr_proc.a`.
+internal fun hasWorkerLinkLib(existingLinks: &StringList): Bool {
+  for (i in 0u64 until existingLinks.size()) {
+    val entry = existingLinks.at(i)
+    if (isWorkerLinkLibPath(entry)) { return true }
+  }
+  false
+}
+
+// Compute ordered `libhr_worker.a` search candidates relative to the `clever-hot-reload` binary.
+internal fun workerLibCandidatesFromExecutable(executablePath: &String): StringList {
+  var candidates = stringList()
+  val executableDirectory = pathParent(executablePath)
+  if (executableDirectory == null || executableDirectory.len == 0u64) {
+    return candidates
+  }
+  candidates.add(pathNormalize(pathJoin(executableDirectory, "libhr_worker.a")))
+  candidates.add(
+    pathNormalize(pathJoin(executableDirectory, "../native/target/release/libhr_worker.a"))
+  )
+  candidates.add(
+    pathNormalize(pathJoin(executableDirectory, "../native/target/debug/libhr_worker.a"))
+  )
+  candidates
+}
+
+// Compute ordered `libhr_worker.a` search candidates from a project's `clever.toml`
+// `hot_reload` / `clever_hot_reload` path dependencies.
+internal fun workerLibCandidatesFromProjectManifest(
+  projectRoot: &String,
+  manifestText: &String
+): StringList {
+  var candidates = stringList()
+  val dependencyPaths = parseHotReloadDepPaths(manifestText)
+  for (i in 0u64 until dependencyPaths.size()) {
+    val dependencyPath = dependencyPaths.at(i)
+    val dependencyDirectory =
+      if (pathIsAbsolute(dependencyPath)) {
+        pathNormalize(dependencyPath)
+      } else {
+        pathNormalize(pathJoin(projectRoot, dependencyPath))
+      }
+    candidates.add(pathNormalize(pathJoin(
+      dependencyDirectory,
+      "native/target/release/libhr_worker.a"
+    )))
+    candidates.add(pathNormalize(pathJoin(
+      dependencyDirectory,
+      "native/target/debug/libhr_worker.a"
+    )))
+  }
+  candidates
+}
+
+private fun appendOptionalString(target: &mut StringList, value: &String?) {
+  when (value) {
+    is Some -> target.add(value.value.share())
+    null -> {}
+  }
+}
+
+private fun firstExistingFile(hostFs: &mut HrHostFs, candidates: &StringList): String? {
+  for (i in 0u64 until candidates.size()) {
+    val candidate = candidates.at(i)
+    if (hostFs.fsPathType(candidate.utf8) == HR_PATH_FILE) {
+      return candidate
+    }
+  }
+  null
+}
+
+// Auto-discover `libhr_worker.a` for `--worker` mode when no worker staticlib was manually passed.
+// Search order:
+//   1. `$HR_WORKER_LIB` environment variable (validated if set and non-empty).
+//   2. Relative to the running `clever-hot-reload` executable (`osSelfExe`).
+//   3. Project `clever.toml` `[deps]` / `[override]` `hot_reload` / `clever_hot_reload` path.
+internal partial fun resolveWorkerLinkLib(
+  hostFs: &mut HrHostFs,
+  arguments: &Args,
+  projectRoot: &String,
+  existingLinks: &StringList
+): Result<String?, String> {
+  if (hasWorkerLinkLib(existingLinks)) {
+    return Ok(null)
+  }
+
+  // 1. Explicit environment override `$HR_WORKER_LIB`
+  val environmentOverrideBytes = arguments.env(b"HR_WORKER_LIB")
+  if (environmentOverrideBytes != null) {
+    val overridePath =
+      String.fromUtf8(environmentOverrideBytes)
+      ?: return Err(
+        "clever-hot-reload: HR_WORKER_LIB contains invalid UTF-8; set it to a valid libhr_worker.a path or unset it"
+      )
+    if (overridePath.len > 0u64) {
+      if (hostFs.fsPathType(overridePath.utf8) == HR_PATH_FILE) {
+        return Ok(Some(overridePath))
+      }
+      return Err(
+        "clever-hot-reload: HR_WORKER_LIB points to missing or non-file path `$overridePath` (build `native/target/release/libhr_worker.a` via `cargo build --release --workspace --manifest-path native/Cargo.toml`, pass `--link <path>`, or unset HR_WORKER_LIB)"
+      )
+    }
+  }
+
+  // 2. Sibling / relative to `clever-hot-reload` executable
+  val selfExecutable = osSelfExe(hostFs)
+  if (selfExecutable != null) {
+    val executableCandidates = workerLibCandidatesFromExecutable(selfExecutable)
+    val foundFromExecutable = firstExistingFile(hostFs, executableCandidates)
+    if (foundFromExecutable != null) {
+      return Ok(Some(foundFromExecutable))
+    }
+  }
+
+  // 3. Project `clever.toml` `[deps]` / `[override]` path for `hot_reload` / `clever_hot_reload`
+  val manifestPath = pathJoin(projectRoot, "clever.toml")
+  if (hostFs.fsPathType(manifestPath.utf8) == HR_PATH_FILE) {
+    val manifestBytes = osReadFile(hostFs, manifestPath)
+    if (manifestBytes != null) {
+      val manifestText = String.fromUtf8(manifestBytes)
+      if (manifestText != null) {
+        val manifestCandidates = workerLibCandidatesFromProjectManifest(projectRoot, manifestText)
+        val foundFromManifest = firstExistingFile(hostFs, manifestCandidates)
+        if (foundFromManifest != null) {
+          return Ok(Some(foundFromManifest))
+        }
+      }
+    }
+  }
+
+  Err(
+    "clever-hot-reload: could not locate `libhr_worker.a` for `--worker` mode. Build it with `cargo build --release --workspace --manifest-path native/Cargo.toml`, or specify it via `--link <path/to/libhr_worker.a>` or `HR_WORKER_LIB=<path/to/libhr_worker.a>`."
+  )
+}
+
+partial fun main(
+  io: Io,
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio
+): U8 {
+  val (_, _, _, _, initialClock, _, initialNetwork, arguments) = io
+  var clock = initialClock
+  var network = initialNetwork
+
+  var rawArguments = stringList()
+  val argumentCount = arguments.len()
+  var i = 0u64
+  while (i < argumentCount) {
+    rawArguments.add(argString(arguments, i))
+    i = i + 1u64
+  }
+
+  val cleverEnvironmentBytes = arguments.env(b"CLEVER")
+  val defaultClever =
+    if (cleverEnvironmentBytes != null) {
+      String.fromUtf8(cleverEnvironmentBytes) ?: "clever"
+    } else {
+      "clever"
+    }
+  val parsed = parseCliArgs(rawArguments, defaultClever)
+  when (parsed) {
+    is CliParseResult.ShowHelp -> {
+      printUsage(hostStdio)
+      0u8
+    }
+    is CliParseResult.ShowVersion -> {
+      logOut(hostStdio, "clever-hot-reload 0.1.0")
+      0u8
+    }
+    is CliParseResult.Error -> {
+      logErr(hostStdio, parsed.message)
+      2u8
+    }
+    is CliParseResult.Run -> {
+      val (entry, projectDirectory) = resolveTarget(hostFs, parsed.options.target)
+      val rawOutput =
+        if (parsed.options.outputBinary.len > 0u64) {
+          parsed.options.outputBinary.share()
+        } else {
+          pathJoin(projectDirectory, ".hot-reload/app")
+        }
+      val finalOutput = resolveOutPath(hostFs, rawOutput)
+
+      val launchConfig = LaunchConfig(
+        finalOutput.share(),
+        cloneStringList(parsed.options.applicationArguments)
+      )
+
+      var buildLinks = cloneStringList(parsed.options.links)
+      if (parsed.options.workerMode && parsed.options.buildCommand.len == 0u64) {
+        val workerLibResult =
+          resolveWorkerLinkLib(hostFs, arguments, projectDirectory, buildLinks)
+        when (workerLibResult) {
+          is Ok -> appendOptionalString(buildLinks, workerLibResult.value)
+          is Err -> {
+            logErr(hostStdio, workerLibResult.error)
+            return 2u8
+          }
+        }
+      }
+
+      val buildConfig = BuildConfig(
+        entry,
+        projectDirectory,
+        finalOutput,
+        parsed.options.cleverBinary.share(),
+        buildLinks,
+        parsed.options.splitUnits,
+        parsed.options.enableHostCapabilities,
+        parsed.options.profile.share(),
+        parsed.options.debugFlag,
+        parsed.options.buildCommand.share()
+      )
+
+      if (!parsed.options.hotReload) {
+        return runDirectOnce(
+          hostProc,
+          hostFs,
+          hostStdio,
+          buildConfig,
+          launchConfig,
+          parsed.options.graceMilliseconds,
+          clock,
+          network
+        )
+      }
+
+      if (parsed.options.workerMode) {
+        val workerConfig = WorkerCliConfig(
+          buildConfig,
+          launchConfig,
+          cloneStringList(parsed.options.extraWatch),
+          parsed.options.debounceMilliseconds,
+          parsed.options.pollMilliseconds,
+          parsed.options.timeoutMilliseconds,
+          parsed.options.graceMilliseconds,
+          parsed.options.maximumPayload,
+          parsed.options.freshOnLoadError
+        )
+        return runWorkerCliMode(hostProc, hostFs, hostStdio, workerConfig, clock, network)
+      }
+
+      val airConfig = AirConfig(
+        buildConfig,
+        launchConfig,
+        cloneStringList(parsed.options.extraWatch),
+        parsed.options.debounceMilliseconds,
+        parsed.options.pollMilliseconds,
+        parsed.options.graceMilliseconds
+      )
+      runAirMode(hostProc, hostFs, hostStdio, airConfig, clock, network)
+    }
+  }
+}
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+private fun hasSubstr(haystack: &String, needle: &String): Bool {
+  val haystackBytes = haystack.utf8
+  val needleBytes = needle.utf8
+  if (needleBytes.len == 0u64) { return true }
+  if (needleBytes.len > haystackBytes.len) { return false }
+  val limit = haystackBytes.len - needleBytes.len + 1u64
+  var i = 0u64
+  while (i < limit) decreases (limit - i) {
+    val start = haystackBytes.findByte(needleBytes[0u64], i)
+    if (start >= limit) { return false }
+    var matched = true
+    for (k in 1u64 until needleBytes.len) {
+      if (haystackBytes[start + k] != needleBytes[k]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) { return true }
+    i = start + 1u64
+  }
+  false
+}
+
+private fun hasParseError(arguments: &StringList, expectedSubstring: &String): Bool {
+  val parseResult = parseCliArgs(arguments, "clever")
+  when (parseResult) {
+    is CliParseResult.Error -> hasSubstr(parseResult.message, expectedSubstring)
+    else -> false
+  }
+}
+
+private fun args1(firstArgument: String): StringList {
+  var output = stringList()
+  output.add(firstArgument)
+  output
+}
+
+private fun args2(firstArgument: String, secondArgument: String): StringList {
+  var output = stringList()
+  output.add(firstArgument)
+  output.add(secondArgument)
+  output
+}
+
+private fun isNoneU64(value: U64?): Bool = value == null
+
+test "splitLongOption handles inline, empty, plain, short, and malformed arguments" {
+  val debounceOption = splitLongOption("--debounce=150")
+  checkEq(debounceOption.key.share(), "--debounce")
+  check(debounceOption.hasInline)
+  checkEq(debounceOption.inlineValue.share(), "150")
+
+  // Splits on the first `=` only
+  val buildCommandOption = splitLongOption("--build-cmd=FOO=1 make all")
+  checkEq(buildCommandOption.key.share(), "--build-cmd")
+  check(buildCommandOption.hasInline)
+  checkEq(buildCommandOption.inlineValue.share(), "FOO=1 make all")
+
+  val emptyOutputOption = splitLongOption("--out=")
+  checkEq(emptyOutputOption.key.share(), "--out")
+  check(emptyOutputOption.hasInline)
+  checkEq(emptyOutputOption.inlineValue.share(), "")
+
+  val bareOption = splitLongOption("--debounce")
+  checkEq(bareOption.key.share(), "--debounce")
+  check(!bareOption.hasInline)
+  checkEq(bareOption.inlineValue.share(), "")
+
+  val doubleDashOption = splitLongOption("--")
+  checkEq(doubleDashOption.key.share(), "--")
+  check(!doubleDashOption.hasInline)
+
+  val emptyKeyOption = splitLongOption("--=foo")
+  checkEq(emptyKeyOption.key.share(), "--=foo")
+  check(!emptyKeyOption.hasInline)
+
+  val shortInlineOption = splitLongOption("-o=foo")
+  checkEq(shortInlineOption.key.share(), "-o=foo")
+  check(!shortInlineOption.hasInline)
+}
+
+test "parseBoundedU64 enforces inclusive timing and payload ranges" {
+  // Debounce / grace: 0..=3600000
+  checkEq(parseBoundedU64("0", 0u64, MAX_DEBOUNCE_MS) ?: 999u64, 0u64)
+  checkEq(parseBoundedU64("3600000", 0u64, MAX_DEBOUNCE_MS) ?: 0u64, MAX_DEBOUNCE_MS)
+  check(isNoneU64(parseBoundedU64("3600001", 0u64, MAX_DEBOUNCE_MS)))
+
+  // Poll: 10..=3600000
+  check(isNoneU64(parseBoundedU64("9", MIN_POLL_MS, MAX_POLL_MS)))
+  checkEq(parseBoundedU64("10", MIN_POLL_MS, MAX_POLL_MS) ?: 0u64, MIN_POLL_MS)
+  checkEq(parseBoundedU64("3600000", MIN_POLL_MS, MAX_POLL_MS) ?: 0u64, MAX_POLL_MS)
+  check(isNoneU64(parseBoundedU64("3600001", MIN_POLL_MS, MAX_POLL_MS)))
+
+  // Timeout: 100..=86400000
+  check(isNoneU64(parseBoundedU64("99", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)))
+  checkEq(parseBoundedU64("100", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS) ?: 0u64, MIN_TIMEOUT_MS)
+  checkEq(parseBoundedU64("86400000", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS) ?: 0u64, MAX_TIMEOUT_MS)
+  check(isNoneU64(parseBoundedU64("86400001", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)))
+
+  // Grace: 0..=3600000
+  checkEq(parseBoundedU64("0", 0u64, MAX_GRACE_MS) ?: 999u64, 0u64)
+  checkEq(parseBoundedU64("3600000", 0u64, MAX_GRACE_MS) ?: 0u64, MAX_GRACE_MS)
+  check(isNoneU64(parseBoundedU64("3600001", 0u64, MAX_GRACE_MS)))
+
+  // Malformed / negative / overflow
+  check(isNoneU64(parseBoundedU64("", 0u64, MAX_DEBOUNCE_MS)))
+  check(isNoneU64(parseBoundedU64("-1", 0u64, MAX_DEBOUNCE_MS)))
+  check(isNoneU64(parseBoundedU64("12ms", 0u64, MAX_DEBOUNCE_MS)))
+  check(isNoneU64(parseBoundedU64("99999999999999999999999999", 0u64, MAX_TIMEOUT_MS)))
+}
+
+test "parseCliArgs parses --key=value across all options and preserves -- passthrough" {
+  var arguments = stringList()
+  arguments.add("--worker")
+  arguments.add("--watch=extra1")
+  arguments.add("--watch=extra2")
+  arguments.add("--link=liba.a")
+  arguments.add("--debounce=0")
+  arguments.add("--poll=3600000")
+  arguments.add("--timeout=86400000")
+  arguments.add("--grace=3600000")
+  arguments.add("--max-payload=1024")
+  arguments.add("--out=/tmp/app=bin")
+  arguments.add("--build-cmd=FOO=1 make")
+  arguments.add("--clever=/opt/clever")
+  arguments.add("--on-load-error=fresh")
+  arguments.add("--caps=host")
+  arguments.add("--hot-reload=true")
+  arguments.add("--dev")
+  arguments.add("-g")
+  arguments.add("--no-split-units")
+  arguments.add("src/app.clvr")
+  arguments.add("--")
+  arguments.add("--debounce=999999999")
+  arguments.add("--worker=true")
+  arguments.add("")
+  arguments.add("--")
+
+  val parseResult = parseCliArgs(arguments, "clever")
+  val matchesExpected =
+    when (parseResult) {
+      is CliParseResult.Run ->
+        parseResult.options.workerMode &&
+        parseResult.options.hotReload &&
+        !parseResult.options.splitUnits &&
+        parseResult.options.enableHostCapabilities &&
+        parseResult.options.freshOnLoadError &&
+        parseResult.options.debugFlag &&
+        parseResult.options.profile == "dev" &&
+        parseResult.options.buildCommand == "FOO=1 make" &&
+        parseResult.options.outputBinary == "/tmp/app=bin" &&
+        parseResult.options.cleverBinary == "/opt/clever" &&
+        parseResult.options.debounceMilliseconds == 0u64 &&
+        parseResult.options.pollMilliseconds == 3_600_000u64 &&
+        parseResult.options.timeoutMilliseconds == 86_400_000u64 &&
+        parseResult.options.graceMilliseconds == 3_600_000u64 &&
+        parseResult.options.maximumPayload == 1024u32 &&
+        parseResult.options.target == "src/app.clvr" &&
+        parseResult.options.extraWatch.size() == 2u64 &&
+        parseResult.options.extraWatch.at(0u64) == "extra1" &&
+        parseResult.options.extraWatch.at(1u64) == "extra2" &&
+        parseResult.options.links.size() == 1u64 &&
+        parseResult.options.links.at(0u64) == "liba.a" &&
+        parseResult.options.applicationArguments.size() == 4u64 &&
+        parseResult.options.applicationArguments.at(0u64) == "--debounce=999999999" &&
+        parseResult.options.applicationArguments.at(1u64) == "--worker=true" &&
+        parseResult.options.applicationArguments.at(2u64) == "" &&
+        parseResult.options.applicationArguments.at(3u64) == "--"
+      else -> false
+    }
+  check(matchesExpected)
+}
+
+test "parseCliArgs parses space-separated options including --caps and --on-load-error" {
+  var arguments = stringList()
+  arguments.add("-w")
+  arguments.add("w1")
+  arguments.add("--watch")
+  arguments.add("w2")
+  arguments.add("--link")
+  arguments.add("libb.a")
+  arguments.add("--debounce")
+  arguments.add("250")
+  arguments.add("--poll")
+  arguments.add("10")
+  arguments.add("--timeout")
+  arguments.add("100")
+  arguments.add("--grace")
+  arguments.add("0")
+  arguments.add("--max-payload")
+  arguments.add("64")
+  arguments.add("-o")
+  arguments.add("out_bin")
+  arguments.add("--build-cmd")
+  arguments.add("make build")
+  arguments.add("--clever")
+  arguments.add("/usr/local/bin/clever")
+  arguments.add("--caps")
+  arguments.add("host")
+  arguments.add("--on-load-error")
+  arguments.add("fresh")
+  arguments.add("--on-load-error")
+  arguments.add("fail")
+  arguments.add("--hot-reload")
+  arguments.add("--hot-reload=false")
+  arguments.add("examples/hello_cli")
+
+  val parseResult = parseCliArgs(arguments, "clever")
+  val matchesExpected =
+    when (parseResult) {
+      is CliParseResult.Run ->
+        !parseResult.options.workerMode &&
+        !parseResult.options.hotReload &&
+        parseResult.options.enableHostCapabilities &&
+        !parseResult.options.freshOnLoadError &&
+        parseResult.options.debounceMilliseconds == 250u64 &&
+        parseResult.options.pollMilliseconds == 10u64 &&
+        parseResult.options.timeoutMilliseconds == 100u64 &&
+        parseResult.options.graceMilliseconds == 0u64 &&
+        parseResult.options.maximumPayload == 64u32 &&
+        parseResult.options.outputBinary == "out_bin" &&
+        parseResult.options.buildCommand == "make build" &&
+        parseResult.options.cleverBinary == "/usr/local/bin/clever" &&
+        parseResult.options.target == "examples/hello_cli" &&
+        parseResult.options.extraWatch.size() == 2u64 &&
+        parseResult.options.links.size() == 1u64
+      else -> false
+    }
+  check(matchesExpected)
+
+  // Standalone --hot-reload does not consume the following target positional argument
+  val standaloneResult = parseCliArgs(args2("--hot-reload", "examples/hello_cli"), "clever")
+  val standaloneMatches =
+    when (standaloneResult) {
+      is CliParseResult.Run ->
+        standaloneResult.options.hotReload &&
+        standaloneResult.options.target == "examples/hello_cli"
+      else -> false
+    }
+  check(standaloneMatches)
+
+  // --help and --version still work
+  check(parseCliArgs(args1("--help"), "clever") is CliParseResult.ShowHelp)
+  check(parseCliArgs(args1("--version"), "clever") is CliParseResult.ShowVersion)
+}
+
+test "parseCliArgs rejects out-of-range timing options, empty values, invalid enums, and boolean assignments" {
+  // Timing upper and lower bounds (both --opt=val and --opt val)
+  check(hasParseError(args1("--debounce=3600001"), "0..=3600000"))
+  check(hasParseError(args2("--debounce", "3600001"), "0..=3600000"))
+  check(hasParseError(args1("--poll=9"), "10..=3600000"))
+  check(hasParseError(args1("--poll=3600001"), "10..=3600000"))
+  check(hasParseError(args2("--poll", "3600001"), "10..=3600000"))
+  check(hasParseError(args1("--timeout=99"), "100..=86400000"))
+  check(hasParseError(args1("--timeout=86400001"), "100..=86400000"))
+  check(hasParseError(args2("--timeout", "86400001"), "100..=86400000"))
+  check(hasParseError(args1("--grace=3600001"), "0..=3600000"))
+  check(hasParseError(args2("--grace", "3600001"), "0..=3600000"))
+  check(hasParseError(args1("--max-payload=63"), "64..=1073741824"))
+  check(hasParseError(args1("--max-payload=1073741825"), "64..=1073741824"))
+
+  // Empty values on required path/command options
+  check(hasParseError(args1("--watch="), "non-empty"))
+  check(hasParseError(args2("--watch", ""), "non-empty"))
+  check(hasParseError(args2("-w", ""), "non-empty"))
+  check(hasParseError(args1("--link="), "non-empty"))
+  check(hasParseError(args2("--link", ""), "non-empty"))
+  check(hasParseError(args1("--out="), "non-empty"))
+  check(hasParseError(args2("--out", ""), "non-empty"))
+  check(hasParseError(args2("-o", ""), "non-empty"))
+  check(hasParseError(args1("--clever="), "non-empty"))
+  check(hasParseError(args2("--clever", ""), "non-empty"))
+  check(hasParseError(args1("--build-cmd="), "non-empty"))
+  check(hasParseError(args2("--build-cmd", ""), "non-empty"))
+
+  // Invalid enum values and missing enum arguments
+  check(hasParseError(args1("--caps="), "invalid --caps"))
+  check(hasParseError(args1("--caps=net"), "invalid --caps"))
+  check(hasParseError(args2("--caps", "net"), "invalid --caps"))
+  check(hasParseError(args1("--caps"), "requires a value"))
+  check(hasParseError(args1("--on-load-error="), "invalid --on-load-error"))
+  check(hasParseError(args1("--on-load-error=ignore"), "invalid --on-load-error"))
+  check(hasParseError(args2("--on-load-error", "ignore"), "invalid --on-load-error"))
+  check(hasParseError(args1("--on-load-error"), "requires a value"))
+  check(hasParseError(args1("--hot-reload="), "invalid --hot-reload"))
+  check(hasParseError(args1("--hot-reload=yes"), "invalid --hot-reload"))
+  check(hasParseError(args1("--hot-reload=1"), "invalid --hot-reload"))
+
+  // Unexpected `=...` attached to boolean flags
+  check(hasParseError(args1("--worker=true"), "does not take a value"))
+  check(hasParseError(args1("--dev=1"), "does not take a value"))
+  check(hasParseError(args1("--help=1"), "does not take a value"))
+  check(hasParseError(args1("--version=1"), "does not take a value"))
+  check(hasParseError(args1("--release=true"), "does not take a value"))
+  check(hasParseError(args1("--asan=true"), "does not take a value"))
+  check(hasParseError(args1("--no-hot-reload=true"), "does not take a value"))
+  check(hasParseError(args1("--no-split-units=false"), "does not take a value"))
+
+  // Missing arguments at end of argv
+  check(hasParseError(args1("--watch"), "requires a path"))
+  check(hasParseError(args1("-w"), "requires a path"))
+  check(hasParseError(args1("--link"), "requires a file"))
+  check(hasParseError(args1("--debounce"), "requires a millisecond"))
+  check(hasParseError(args1("--poll"), "requires a millisecond"))
+  check(hasParseError(args1("--timeout"), "requires a millisecond"))
+  check(hasParseError(args1("--grace"), "requires a millisecond"))
+  check(hasParseError(args1("--max-payload"), "requires a byte"))
+  check(hasParseError(args1("--out"), "requires an output"))
+  check(hasParseError(args1("-o"), "requires an output"))
+  check(hasParseError(args1("--build-cmd"), "requires a command"))
+  check(hasParseError(args1("--clever"), "requires a binary"))
+
+  // Malformed / unknown options and incompatible flags
+  check(hasParseError(args1("--=foo"), "unknown option"))
+  check(hasParseError(args1("-o=foo"), "unknown option"))
+  check(hasParseError(args1("-w=foo"), "unknown option"))
+  check(hasParseError(args2("--worker", "--hot-reload=false"), "cannot be combined"))
+}
+
+test "normalizeOutputAgainstBase normalizes relative, dot, and parent segments" {
+  checkEq(normalizeOutputAgainstBase("/work/proj", "./sub/app"), "/work/proj/sub/app")
+  checkEq(normalizeOutputAgainstBase("/work/proj", "sub/./app"), "/work/proj/sub/app")
+  checkEq(normalizeOutputAgainstBase("/work/proj", "../out/app"), "/work/out/app")
+  checkEq(normalizeOutputAgainstBase("/work/proj", "bare_app"), "/work/proj/bare_app")
+  checkEq(normalizeOutputAgainstBase("/work/proj", "/abs/dir/./sub/../app"), "/abs/dir/app")
+}
+
+test "hasWorkerLinkLib boundary-checks libhr_worker.a and libhr_proc.a" {
+  check(isWorkerLinkLibPath("libhr_worker.a"))
+  check(isWorkerLinkLibPath("/opt/hr/libhr_worker.a"))
+  check(isWorkerLinkLibPath("./native/target/release/libhr_worker.a"))
+  check(isWorkerLinkLibPath("libhr_proc.a"))
+  check(isWorkerLinkLibPath("/opt/hr/libhr_proc.a"))
+
+  // Boundary checks reject partial suffix matches and unrelated libraries
+  check(!isWorkerLinkLibPath("my_libhr_worker.a"))
+  check(!isWorkerLinkLibPath("foolibhr_proc.a"))
+  check(!isWorkerLinkLibPath("libhr_worker.a.bak"))
+  check(!isWorkerLinkLibPath("/opt/hr/libcustom.a"))
+  check(!isWorkerLinkLibPath(""))
+
+  var emptyLinks = stringList()
+  check(!hasWorkerLinkLib(emptyLinks))
+
+  var unrelatedLinks = stringList()
+  unrelatedLinks.add("/usr/lib/libfoo.a")
+  unrelatedLinks.add("extra_libhr_worker.a")
+  check(!hasWorkerLinkLib(unrelatedLinks))
+
+  var workerLinks = stringList()
+  workerLinks.add("/usr/lib/libfoo.a")
+  workerLinks.add("/repo/native/target/release/libhr_worker.a")
+  check(hasWorkerLinkLib(workerLinks))
+
+  var procLinks = stringList()
+  procLinks.add("libhr_proc.a")
+  check(hasWorkerLinkLib(procLinks))
+}
+
+test "workerLibCandidatesFromExecutable and workerLibCandidatesFromProjectManifest compute ordered discovery paths" {
+  val executableCandidates = workerLibCandidatesFromExecutable("/repo/build/clever-hot-reload")
+  checkEq(executableCandidates.size(), 3u64)
+  checkEq(executableCandidates.at(0u64), "/repo/build/libhr_worker.a")
+  checkEq(executableCandidates.at(1u64), "/repo/native/target/release/libhr_worker.a")
+  checkEq(executableCandidates.at(2u64), "/repo/native/target/debug/libhr_worker.a")
+
+  val inlineManifest =
+    "[package]\nname = \"app\"\n\n[deps]\nother = { path = \"../other\" }\nhot_reload = { path = \"../clever-hot-reload\" }\n"
+  val inlineCandidates = workerLibCandidatesFromProjectManifest("/work/app", inlineManifest)
+  checkEq(inlineCandidates.size(), 2u64)
+  checkEq(inlineCandidates.at(0u64), "/work/clever-hot-reload/native/target/release/libhr_worker.a")
+  checkEq(inlineCandidates.at(1u64), "/work/clever-hot-reload/native/target/debug/libhr_worker.a")
+
+  val subtableAndOverrideManifest =
+    "[deps.clever_hot_reload]\npath = \"../fallback-hr\"\n\n[override]\nhot_reload = { path = \"/opt/override-hr\" }\n"
+  val overrideCandidates =
+    workerLibCandidatesFromProjectManifest("/work/app", subtableAndOverrideManifest)
+  checkEq(overrideCandidates.size(), 4u64)
+  checkEq(overrideCandidates.at(0u64), "/opt/override-hr/native/target/release/libhr_worker.a")
+  checkEq(overrideCandidates.at(1u64), "/opt/override-hr/native/target/debug/libhr_worker.a")
+  checkEq(overrideCandidates.at(2u64), "/work/fallback-hr/native/target/release/libhr_worker.a")
+  checkEq(overrideCandidates.at(3u64), "/work/fallback-hr/native/target/debug/libhr_worker.a")
+}

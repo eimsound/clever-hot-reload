@@ -1,0 +1,431 @@
+package hot_reload
+
+import std.io.{Read, Write, writeAll, memStream, MemStream}
+import self.protocol.*
+import self.worker.*
+
+// Pure-Clever stream transport (`std.io.Read` / `std.io.Write`) for `WorkerHandler`.
+// Kept in a dedicated module so stdio Workers importing `hot_reload.worker.*` do not pull
+// `std.io` / `std.time` into their compilation graph.
+
+private const workerStepBudget: U64 = 18446744073709551615u64
+
+// Read exactly `requiredBytes` bytes from `reader` into `destination`.
+// Returns: 0 = full read, 1 = clean EOF before any bytes, 2 = truncated/IO error.
+private fun <R: Read> streamReadExact(
+  reader: &mut R,
+  readHandle: U64,
+  requiredBytes: U64,
+  scratch: &mut Buf<U8>,
+  destination: &mut Buf<U8>
+): U64 {
+  if (requiredBytes == 0u64) { return 0u64 }
+  val targetCapacity = if (requiredBytes < 4096u64) { requiredBytes } else { 4096u64 }
+  if (scratch.len < targetCapacity) {
+    scratch = Bytes.zeros(targetCapacity)
+  }
+  var bytesRead = 0u64
+  while (bytesRead < requiredBytes) decreases (requiredBytes - bytesRead) {
+    val remaining = requiredBytes - bytesRead
+    val requestedBytes = if (remaining < scratch.len) { remaining } else { scratch.len }
+    val chunkRead = reader.readSome(readHandle, scratch.sub(0u64, requestedBytes))
+    if (chunkRead == 0u64) {
+      if (bytesRead == 0u64) { return 1u64 }
+      return 2u64
+    }
+    if (chunkRead > requestedBytes) { return 2u64 }
+    destination.append(scratch.sub(0u64, chunkRead))
+    bytesRead = bytesRead + chunkRead
+  }
+  0u64
+}
+
+// Pure-Clever Worker loop over any `Read` + `Write` capability/stream.
+fun <H: WorkerHandler, R: Read, W: Write> runWorkerStream(
+  handler: &mut H,
+  reader: &mut R,
+  readHandle: U64,
+  writer: &mut W,
+  writeHandle: U64,
+  maximumPayload: U32? = null
+): WorkerExit {
+  var effectiveMaximumPayload = maximumPayload ?: MAX_FRAME_PAYLOAD
+  var scratch = Bytes()
+  var headerBytes = Bytes.withCapacity(FRAME_HEADER_SIZE)
+  var steps = workerStepBudget
+  while (steps > 0u64) decreases (steps) {
+    steps = steps - 1u64
+    headerBytes.clear()
+    val headerStatus =
+      streamReadExact(reader, readHandle, FRAME_HEADER_SIZE, scratch, headerBytes)
+    if (headerStatus == 1u64) { return WorkerExit.Eof }
+    if (headerStatus != 0u64) { return WorkerExit.ProtocolError(FrameDecodeError.TruncatedHeader) }
+
+    val headerResult = decodeHeader(headerBytes, effectiveMaximumPayload)
+    val header =
+      when (headerResult) {
+        is Ok -> headerResult.value
+        is Err -> return WorkerExit.ProtocolError(headerResult.error)
+      }
+
+    var payload = Bytes.withCapacity(header.payloadLength.toU64())
+    val payloadStatus =
+      streamReadExact(reader, readHandle, header.payloadLength.toU64(), scratch, payload)
+    if (payloadStatus != 0u64) { return WorkerExit.ProtocolError(FrameDecodeError.TruncatedPayload) }
+
+    val request = Frame(header.opcode, payload)
+    val rawReply = dispatchFrame(handler, request)
+    val (reply, nextMaximumPayload) =
+      applyHelloNegotiation(request, rawReply, maximumPayload, effectiveMaximumPayload)
+    effectiveMaximumPayload = nextMaximumPayload
+
+    val wireResult = encodeReplyOrErr(reply, effectiveMaximumPayload)
+    val wireSucceeded =
+      when (wireResult) {
+        is Ok -> writeAll(writer, writeHandle, wireResult.value) == wireResult.value.len
+        is Err -> return WorkerExit.ProtocolError(wireResult.error)
+      }
+    if (!wireSucceeded) { return WorkerExit.IoError }
+    if (reply.shouldStop) { return WorkerExit.Shutdown }
+  }
+  WorkerExit.Eof
+}
+
+// ---- Unit tests (pure Clever over MemStream) ----------------------------------------
+
+private data TestCounterWorker(val count: U64)
+
+impl WorkerHandler for TestCounterWorker {
+  fun onHello(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    output.append(encodeHelloPayload(PROTOCOL_VERSION))
+    ResponseOp.Ok
+  }
+
+  fun onCall(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    if (payload == b"inc") {
+      this = this.copy(count = this.count +% 1u64)
+      output.pushLe64(this.count)
+      return ResponseOp.Ok
+    }
+    if (payload == b"get") {
+      output.pushLe64(this.count)
+      return ResponseOp.Ok
+    }
+    if (payload == b"big") {
+      output.append(Bytes.zeros(128u64))
+      return ResponseOp.Ok
+    }
+    output.append(b"unknown cmd")
+    ResponseOp.Err
+  }
+
+  fun onSaveState(&mut this, output: &mut Buf<U8>): ResponseOp {
+    output.pushLe64(this.count)
+    ResponseOp.Ok
+  }
+
+  fun onLoadState(&mut this, state: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    if (state.len != 8u64) {
+      output.append(b"bad state length")
+      return ResponseOp.Err
+    }
+    this = this.copy(count = state.loadLe64(0u64))
+    ResponseOp.Ok
+  }
+}
+
+test "worker stream dispatch and state save/load round-trip" {
+  // Phase 1: run Worker #1 -> HELLO, CALL(inc), CALL(inc), SAVE_STATE, SHUTDOWN
+  var firstInputBytes = Bytes()
+  val helloEncoded =
+    encodeFrameInto(firstInputBytes, FrameOp.Hello, encodeHelloPayload(PROTOCOL_VERSION))
+  val firstCallEncoded = encodeFrameInto(firstInputBytes, FrameOp.Call, b"inc")
+  val secondCallEncoded = encodeFrameInto(firstInputBytes, FrameOp.Call, b"inc")
+  val saveStateEncoded = encodeFrameInto(firstInputBytes, FrameOp.SaveState, Bytes())
+  val shutdownEncoded = encodeFrameInto(firstInputBytes, FrameOp.Shutdown, Bytes())
+  check(
+    helloEncoded is Ok &&
+      firstCallEncoded is Ok &&
+      secondCallEncoded is Ok &&
+      saveStateEncoded is Ok &&
+      shutdownEncoded is Ok
+  )
+
+  var firstReader = memStream(firstInputBytes, 3u64) // short 3-byte chunks to exercise partial reads
+  var firstWriter = memStream(Bytes(), 5u64) // short 5-byte chunks to exercise partial writes
+  var firstWorker = TestCounterWorker(10u64)
+  val firstExit = runWorkerStream(firstWorker, firstReader, 0u64, firstWriter, 0u64)
+  checkEq(firstExit, WorkerExit.Shutdown)
+  checkEq(firstWorker.count, 12u64)
+
+  // Parse the 5 response frames and extract saved state from frame #4
+  var savedState = Bytes()
+  var responsesValid = false
+  val firstResponse = decodeFrameAt(firstWriter.bytes, 0u64)
+  when (firstResponse) {
+    is Err -> {}
+    is Ok -> {
+      val secondResponse = decodeFrameAt(firstWriter.bytes, firstResponse.value.nextOffset)
+      when (secondResponse) {
+        is Err -> {}
+        is Ok -> {
+          val thirdResponse = decodeFrameAt(firstWriter.bytes, secondResponse.value.nextOffset)
+          when (thirdResponse) {
+            is Err -> {}
+            is Ok -> {
+              val fourthResponse = decodeFrameAt(firstWriter.bytes, thirdResponse.value.nextOffset)
+              when (fourthResponse) {
+                is Err -> {}
+                is Ok -> {
+                  val fifthResponse =
+                    decodeFrameAt(firstWriter.bytes, fourthResponse.value.nextOffset)
+                  when (fifthResponse) {
+                    is Err -> {}
+                    is Ok -> {
+                      if (
+                        firstResponse.value.frame.opcode == FrameOp.Ok &&
+                          secondResponse.value.frame.opcode == FrameOp.Ok &&
+                          secondResponse.value.frame.payload.loadLe64(0u64) == 11u64 &&
+                          thirdResponse.value.frame.opcode == FrameOp.Ok &&
+                          thirdResponse.value.frame.payload.loadLe64(0u64) == 12u64 &&
+                          fourthResponse.value.frame.opcode == FrameOp.Ok &&
+                          fourthResponse.value.frame.payload.len == 8u64 &&
+                          fifthResponse.value.frame.opcode == FrameOp.Ok &&
+                          fifthResponse.value.nextOffset == firstWriter.bytes.len
+                      ) {
+                        savedState.append(fourthResponse.value.frame.payload)
+                        responsesValid = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  check(responsesValid)
+
+  // Phase 2: fresh Worker #2 hydrated via LOAD_STATE(savedState), then CALL(inc), SHUTDOWN
+  var secondInputBytes = Bytes()
+  val loadStateEncoded = encodeFrameInto(secondInputBytes, FrameOp.LoadState, savedState)
+  val thirdCallEncoded = encodeFrameInto(secondInputBytes, FrameOp.Call, b"inc")
+  val secondShutdownEncoded = encodeFrameInto(secondInputBytes, FrameOp.Shutdown, Bytes())
+  check(loadStateEncoded is Ok && thirdCallEncoded is Ok && secondShutdownEncoded is Ok)
+
+  var secondReader = memStream(secondInputBytes, 7u64)
+  var secondWriter = memStream(Bytes(), 0u64)
+  var secondWorker = TestCounterWorker(0u64)
+  val secondExit = runWorkerStream(secondWorker, secondReader, 0u64, secondWriter, 0u64)
+  checkEq(secondExit, WorkerExit.Shutdown)
+  checkEq(secondWorker.count, 13u64)
+}
+
+test "worker oversized reply returns FrameOp.Err instead of exiting silently" {
+  var inputBytes = Bytes()
+  val bigCallEncoded = encodeFrameInto(inputBytes, FrameOp.Call, b"big", 64u32)
+  val incrementCallEncoded = encodeFrameInto(inputBytes, FrameOp.Call, b"inc", 64u32)
+  val shutdownEncoded = encodeFrameInto(inputBytes, FrameOp.Shutdown, Bytes(), 64u32)
+  check(bigCallEncoded is Ok && incrementCallEncoded is Ok && shutdownEncoded is Ok)
+
+  var reader = memStream(inputBytes, 0u64)
+  var writer = memStream(Bytes(), 0u64)
+  var worker = TestCounterWorker(5u64)
+  val exitReason = runWorkerStream(worker, reader, 0u64, writer, 0u64, 64u32)
+  checkEq(exitReason, WorkerExit.Shutdown)
+  checkEq(worker.count, 6u64)
+
+  val firstResponse = decodeFrameAt(writer.bytes, 0u64, 64u32)
+  val receivedError =
+    when (firstResponse) {
+      is Err -> false
+      is Ok -> firstResponse.value.frame.opcode == FrameOp.Err
+    }
+  check(receivedError)
+}
+
+test "worker stream negotiates 8-byte HELLO maxPayload down and returns FrameOp.Err on oversized reply" {
+  // Default worker (no explicit cap) receives HELLO requesting 64-byte cap, then `big` (128B reply)
+  var inputBytes = Bytes()
+  val helloEncoded = encodeFrameInto(
+    inputBytes,
+    FrameOp.Hello,
+    encodeHelloPayloadWithMax(PROTOCOL_VERSION, 64u32),
+    64u32
+  )
+  val bigCallEncoded = encodeFrameInto(inputBytes, FrameOp.Call, b"big", 64u32)
+  val incrementCallEncoded = encodeFrameInto(inputBytes, FrameOp.Call, b"inc", 64u32)
+  val shutdownEncoded = encodeFrameInto(inputBytes, FrameOp.Shutdown, Bytes(), 64u32)
+  check(helloEncoded is Ok && bigCallEncoded is Ok && incrementCallEncoded is Ok && shutdownEncoded is Ok)
+
+  var reader = memStream(inputBytes, 0u64)
+  var writer = memStream(Bytes(), 0u64)
+  var worker = TestCounterWorker(1u64)
+  val exitReason = runWorkerStream(worker, reader, 0u64, writer, 0u64)
+  checkEq(exitReason, WorkerExit.Shutdown)
+  checkEq(worker.count, 2u64)
+
+  val helloResponse = decodeFrameAt(writer.bytes, 0u64, 64u32)
+  val negotiatedOk =
+    when (helloResponse) {
+      is Err -> false
+      is Ok -> {
+        if (
+          helloResponse.value.frame.opcode != FrameOp.Ok ||
+            (decodeHelloVersion(helloResponse.value.frame.payload) ?: 0u32) != PROTOCOL_VERSION ||
+            (decodeHelloMaxPayload(helloResponse.value.frame.payload) ?: 0u32) != 64u32
+        ) {
+          false
+        } else {
+          val bigResponse = decodeFrameAt(writer.bytes, helloResponse.value.nextOffset, 64u32)
+          when (bigResponse) {
+            is Err -> false
+            is Ok -> {
+              if (bigResponse.value.frame.opcode != FrameOp.Err) {
+                false
+              } else {
+                val incResponse = decodeFrameAt(writer.bytes, bigResponse.value.nextOffset, 64u32)
+                when (incResponse) {
+                  is Err -> false
+                  is Ok ->
+                    incResponse.value.frame.opcode == FrameOp.Ok &&
+                    incResponse.value.frame.payload.loadLe64(0u64) == 2u64
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  check(negotiatedOk)
+}
+
+test "worker stream clamps HELLO maxPayload against explicit cap and allows >16 MiB in default mode" {
+  // 1. Default mode accepts > 16 MiB negotiated limit (32 MiB)
+  var highInput = Bytes()
+  val highHello = encodeFrameInto(
+    highInput,
+    FrameOp.Hello,
+    encodeHelloPayloadWithMax(PROTOCOL_VERSION, 33_554_432u32)
+  )
+  val highShutdown = encodeFrameInto(highInput, FrameOp.Shutdown, Bytes())
+  check(highHello is Ok && highShutdown is Ok)
+
+  var highReader = memStream(highInput, 0u64)
+  var highWriter = memStream(Bytes(), 0u64)
+  var highWorker = TestCounterWorker(0u64)
+  checkEq(runWorkerStream(highWorker, highReader, 0u64, highWriter, 0u64), WorkerExit.Shutdown)
+  val highReply = decodeFrameAt(highWriter.bytes, 0u64)
+  val highMatches =
+    when (highReply) {
+      is Err -> false
+      is Ok -> (decodeHelloMaxPayload(highReply.value.frame.payload) ?: 0u32) == 33_554_432u32
+    }
+  check(highMatches)
+
+  // 2. Explicit worker cap (256 B) clamps a higher host request (32 MiB -> 256 B)
+  var clampedReader = memStream(highInput, 0u64)
+  var clampedWriter = memStream(Bytes(), 0u64)
+  var clampedWorker = TestCounterWorker(0u64)
+  checkEq(
+    runWorkerStream(clampedWorker, clampedReader, 0u64, clampedWriter, 0u64, 256u32),
+    WorkerExit.Shutdown
+  )
+  val clampedReply = decodeFrameAt(clampedWriter.bytes, 0u64, 256u32)
+  val clampedMatches =
+    when (clampedReply) {
+      is Err -> false
+      is Ok -> (decodeHelloMaxPayload(clampedReply.value.frame.payload) ?: 0u32) == 256u32
+    }
+  check(clampedMatches)
+}
+
+private data CustomHelloWorker(val helloPayload: Bytes)
+
+impl WorkerHandler for CustomHelloWorker {
+  fun onHello(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    output.append(this.helloPayload)
+    ResponseOp.Ok
+  }
+
+  fun onCall(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    output.append(Bytes.zeros(128u64))
+    ResponseOp.Ok
+  }
+
+  fun onSaveState(&mut this, output: &mut Buf<U8>): ResponseOp = ResponseOp.Ok
+
+  fun onLoadState(&mut this, state: &Bytes, output: &mut Buf<U8>): ResponseOp = ResponseOp.Ok
+}
+
+private fun checkStreamHelloAuthoritative(
+  customHelloPayload: Bytes,
+  requestedLimit: U32,
+  workerCap: U32?,
+  expectedVersion: U32,
+  expectedLimit: U32
+): Bool {
+  var inputBytes = Bytes()
+  val helloEncoded = encodeFrameInto(
+    inputBytes,
+    FrameOp.Hello,
+    encodeHelloPayloadWithMax(PROTOCOL_VERSION, requestedLimit)
+  )
+  val callEncoded = encodeFrameInto(inputBytes, FrameOp.Call, b"big")
+  val shutdownEncoded = encodeFrameInto(inputBytes, FrameOp.Shutdown, Bytes())
+  if (!(helloEncoded is Ok && callEncoded is Ok && shutdownEncoded is Ok)) { return false }
+
+  var reader = memStream(inputBytes, 0u64)
+  var writer = memStream(Bytes(), 0u64)
+  var worker = CustomHelloWorker(customHelloPayload)
+  val exitReason = runWorkerStream(worker, reader, 0u64, writer, 0u64, workerCap)
+  if (exitReason != WorkerExit.Shutdown) { return false }
+
+  val helloResponse = decodeFrameAt(writer.bytes, 0u64, expectedLimit)
+  when (helloResponse) {
+    is Err -> false
+    is Ok -> {
+      if (
+        helloResponse.value.frame.opcode != FrameOp.Ok ||
+          helloResponse.value.frame.payload.len != 8u64 ||
+          (decodeHelloVersion(helloResponse.value.frame.payload) ?: 0u32) != expectedVersion ||
+          (decodeHelloMaxPayload(helloResponse.value.frame.payload) ?: 0u32) != expectedLimit
+      ) {
+        false
+      } else {
+        val callResponse =
+          decodeFrameAt(writer.bytes, helloResponse.value.nextOffset, expectedLimit)
+        when (callResponse) {
+          is Err -> false
+          is Ok -> callResponse.value.frame.opcode == FrameOp.Err
+        }
+      }
+    }
+  }
+}
+
+test "worker stream echoes authoritative HELLO maxPayload for 0-byte, 6-byte, and >=8-byte onHello replies" {
+  // 0-byte onHello reply defaults version to PROTOCOL_VERSION and echoes + enforces negotiated 64B cap
+  check(checkStreamHelloAuthoritative(Bytes(), 64u32, null, PROTOCOL_VERSION, 64u32))
+
+  // 6-byte onHello reply preserves version bytes 0..4 and echoes + enforces negotiated 64B cap
+  check(checkStreamHelloAuthoritative(x"01000000cafe", 64u32, null, PROTOCOL_VERSION, 64u32))
+
+  // 8-byte onHello reply with higher cap (512B) is rewritten to authoritative clamped 64B cap
+  check(
+    checkStreamHelloAuthoritative(
+      encodeHelloPayloadWithMax(PROTOCOL_VERSION, 512u32),
+      256u32,
+      Some(64u32),
+      PROTOCOL_VERSION,
+      64u32
+    )
+  )
+
+  // >8-byte onHello reply is normalized to authoritative 8-byte payload with enforced 64B cap
+  var extendedPayload = encodeHelloPayloadWithMax(2u32, 1024u32)
+  extendedPayload.append(b"extra")
+  check(checkStreamHelloAuthoritative(extendedPayload, 64u32, null, 2u32, 64u32))
+}

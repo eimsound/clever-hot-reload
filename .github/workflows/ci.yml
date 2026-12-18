@@ -1,0 +1,96 @@
+# Linux core verification for clever-hot-reload.
+# Every gate is a step of scripts/verify.sh, so the same commands run locally.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Clever comes from ./clever-toolchain via scripts/install-clever.sh (pinned SHA-256).
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  HOT_RELOAD_VERIFY_JOBS: "4"
+
+jobs:
+  linux-core:
+    name: linux core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          # C toolchain for `clever c --exe`, `script` (bsdutils) for the interactive PTY e2e test,
+          # and `python3` for scripts/verify.sh test discovery and JSON verdict verification.
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bsdutils python3
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        timeout-minutes: 10
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install Clever (version from clever-toolchain, checksum-pinned)
+        timeout-minutes: 15
+        run: |
+          bin_dir=$(scripts/install-clever.sh "$RUNNER_TEMP/clever")
+          case "$bin_dir" in /*) ;; *) echo "::error::install-clever.sh printed '$bin_dir'"; exit 1 ;; esac
+          test -x "$bin_dir/clever"
+          echo "$bin_dir" >>"$GITHUB_PATH"
+
+      - name: Prerequisites
+        id: prereqs
+        run: scripts/verify.sh prereqs
+
+      # The remaining gates run even when an earlier one fails, so one run reports all of them.
+      - name: Clever fmt
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 10
+        run: scripts/verify.sh fmt
+
+      - name: Clever check (src examples)
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 15
+        run: scripts/verify.sh check
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 15
+        run: scripts/verify.sh clippy
+
+      - name: Native tests
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 15
+        run: scripts/verify.sh native
+
+      - name: Clever unit tests
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 20
+        run: scripts/verify.sh tests
+
+      - name: End-to-end tests
+        if: ${{ !cancelled() && steps.prereqs.outcome == 'success' }}
+        timeout-minutes: 25
+        run: scripts/verify.sh e2e

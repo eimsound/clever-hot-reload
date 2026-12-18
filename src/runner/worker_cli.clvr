@@ -1,0 +1,1045 @@
+package hot_reload
+
+import self.proc.*
+import self.watcher.*
+
+// Interactive / pipeable CLI host for `--worker` mode.
+//
+// Event loop architecture:
+// - Idle waits multiplex host stdin + live worker stderr via `HrHostProc.pollStdinAndStderr` so
+//   worker stderr is drained with zero latency without waiting for `pollMilliseconds`.
+// - Rebuilds run non-blockingly through `BuildSlot`: while a watcher-triggered build is in flight,
+//   the host keeps draining surviving worker stderr, running rate-limited `watcher.tick`, and
+//   serving stdin commands (`quit` cancels the watcher build cleanly, `status` reports current
+//   status, `call` executes immediately on the surviving old worker).
+// - Command-triggered `reload` preserves pipelined request/response ordering: while a command
+//   `reload` is active or pending behind an in-flight watcher build, subsequent stdin lines remain
+//   buffered in `PendingCommandQueue` until the command `reload` completes and emits `RELOADED` or
+//   `RELOAD_ERR`, while stdin polling, stderr draining, build polling, and rate-limited watching
+//   continue uninterrupted.
+// - State safety: `SAVE_STATE` is always captured *before* starting a build so a failed build
+//   followed by a runtime trap on the surviving worker still recovers the pre-build snapshot. If
+//   a `call` mutates the surviving worker during an in-flight build (and `reset-state` was not
+//   issued), `saveStateNow` is re-captured right before `reloadBinary` so mid-build mutations are
+//   preserved across the swap. File edits arriving during a build coalesce into a follow-up rebuild
+//   once the active build completes.
+
+data WorkerCliConfig(
+  val build: BuildConfig,
+  val launch: LaunchConfig,
+  val extraWatch: StringList,
+  val debounceMilliseconds: U64,
+  val pollMilliseconds: U64,
+  val callTimeoutMilliseconds: U64,
+  val graceMilliseconds: U64,
+  val maximumPayload: U32,
+  val freshOnLoadError: Bool
+)
+
+private const ACTIVE_BUILD_POLL_CAP_MS: U64 = 10u64
+
+@derive(Eq, Show)
+enum BuildOrigin {
+  Watcher,
+  Command
+}
+
+@derive(Eq, Show)
+data PendingBuildRequest(
+  val origin: BuildOrigin,
+  val triggerPath: String
+)
+
+// Pure coordination state machine tracking an in-flight non-blocking build alongside
+// concurrent stdin commands and mid-build watcher edits.
+data WorkerBuildTracker(
+  val inFlight: Bool,
+  val activeOrigin: BuildOrigin,
+  val stateDirtyDuringBuild: Bool,
+  val stateResetDuringBuild: Bool,
+  val pendingCommandReloads: U64,
+  val pendingWatcherTriggerPath: String?
+)
+
+private fun cloneOptionalString(value: &String?): String? =
+  when (value) {
+    is Some -> Some(value.value.share())
+    null -> null
+  }
+
+internal fun workerBuildTracker(): WorkerBuildTracker =
+  WorkerBuildTracker(false, BuildOrigin.Watcher, false, false, 0u64, null)
+
+fun WorkerBuildTracker.onBuildStarted(&mut this, origin: BuildOrigin) {
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(
+    inFlight = true,
+    activeOrigin = origin,
+    stateDirtyDuringBuild = false,
+    stateResetDuringBuild = false,
+    pendingWatcherTriggerPath = pendingPath
+  )
+}
+
+fun WorkerBuildTracker.onCallDuringBuild(&mut this) {
+  if (!this.inFlight) { return }
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(stateDirtyDuringBuild = true, pendingWatcherTriggerPath = pendingPath)
+}
+
+fun WorkerBuildTracker.onSaveDuringBuild(&mut this) {
+  if (!this.inFlight) { return }
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(
+    stateDirtyDuringBuild = false,
+    stateResetDuringBuild = false,
+    pendingWatcherTriggerPath = pendingPath
+  )
+}
+
+fun WorkerBuildTracker.onResetStateDuringBuild(&mut this) {
+  if (!this.inFlight) { return }
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(
+    stateDirtyDuringBuild = false,
+    stateResetDuringBuild = true,
+    pendingWatcherTriggerPath = pendingPath
+  )
+}
+
+fun WorkerBuildTracker.onWatcherTriggerDuringBuild(&mut this, triggerPath: &String) {
+  this = this.copy(pendingWatcherTriggerPath = Some(triggerPath.share()))
+}
+
+fun WorkerBuildTracker.onCommandReloadDuringBuild(&mut this) {
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(
+    pendingCommandReloads = this.pendingCommandReloads +% 1u64,
+    pendingWatcherTriggerPath = pendingPath
+  )
+}
+
+fun WorkerBuildTracker.shouldResaveBeforeReload(&this): Bool =
+  this.inFlight && this.stateDirtyDuringBuild && !this.stateResetDuringBuild
+
+// Command-triggered `reload` (active or queued behind an in-flight watcher build) pauses
+// dispatching subsequent buffered stdin commands so pipelined sequences like
+// `call inc\nreload\ncall get\nquit\n` execute strictly in request/response order.
+// Background watcher builds with no pending command `reload` keep stdin non-blocking.
+fun WorkerBuildTracker.isCommandDispatchPaused(&this): Bool =
+  (this.inFlight && this.activeOrigin == BuildOrigin.Command) ||
+  this.pendingCommandReloads > 0u64
+
+fun WorkerBuildTracker.onBuildFinished(&mut this) {
+  val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  this = this.copy(
+    inFlight = false,
+    stateDirtyDuringBuild = false,
+    stateResetDuringBuild = false,
+    pendingWatcherTriggerPath = pendingPath
+  )
+}
+
+// Reset all in-flight and queued build state on interrupt/shutdown and return how many
+// active or pending command-triggered `reload` requests still owe a `RELOAD_ERR cancelled` reply.
+fun WorkerBuildTracker.cancelAllAndCountCommandReloads(&mut this): U64 {
+  val activeCommandCount =
+    if (this.inFlight && this.activeOrigin == BuildOrigin.Command) { 1u64 } else { 0u64 }
+  val totalCommandReloads = activeCommandCount +% this.pendingCommandReloads
+  this = workerBuildTracker()
+  totalCommandReloads
+}
+
+fun WorkerBuildTracker.takeNextPendingBuild(&mut this): PendingBuildRequest? {
+  if (this.inFlight) { return null }
+  if (this.pendingCommandReloads > 0u64) {
+    val pendingPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+    this = this.copy(
+      pendingCommandReloads = this.pendingCommandReloads - 1u64,
+      pendingWatcherTriggerPath = pendingPath
+    )
+    return PendingBuildRequest(BuildOrigin.Command, "")
+  }
+  val queuedPath = cloneOptionalString(this.pendingWatcherTriggerPath)
+  if (queuedPath != null) {
+    this = this.copy(pendingWatcherTriggerPath = null)
+    return PendingBuildRequest(BuildOrigin.Watcher, queuedPath)
+  }
+  null
+}
+
+// FIFO queue holding completed stdin command lines while command dispatch is paused
+// for an active or pending explicit `reload`.
+data PendingCommandQueue(
+  val items: Buf<String>,
+  val head: U64
+)
+
+internal fun pendingCommandQueue(): PendingCommandQueue =
+  PendingCommandQueue(Buf<String>(), 0u64)
+
+fun PendingCommandQueue.hasNext(&this): Bool = this.head < this.items.len
+
+fun PendingCommandQueue.pendingCount(&this): U64 =
+  if (this.head < this.items.len) { this.items.len - this.head } else { 0u64 }
+
+fun PendingCommandQueue.push(&mut this, line: String) {
+  var items = this.items.share()
+  val head = this.head
+  this = PendingCommandQueue(Buf<String>(), 0u64)
+  items.push(line)
+  this = PendingCommandQueue(items, head)
+}
+
+fun PendingCommandQueue.popNext(&mut this): String? {
+  if (this.head >= this.items.len) {
+    if (this.items.len > 0u64) {
+      this = PendingCommandQueue(Buf<String>(), 0u64)
+    }
+    return null
+  }
+  val line = this.items[this.head].share()
+  val nextHead = this.head + 1u64
+  if (nextHead >= this.items.len) {
+    this = PendingCommandQueue(Buf<String>(), 0u64)
+  } else if (nextHead >= 64u64 && nextHead * 2u64 >= this.items.len) {
+    var compacted = Buf<String>()
+    for (i in nextHead until this.items.len) {
+      compacted.push(this.items[i].share())
+    }
+    this = PendingCommandQueue(compacted, 0u64)
+  } else {
+    var items = this.items.share()
+    this = PendingCommandQueue(Buf<String>(), 0u64)
+    this = PendingCommandQueue(items, nextHead)
+  }
+  line
+}
+
+internal fun watchTickDue(nowMilliseconds: U64, nextWatchTickMilliseconds: U64): Bool =
+  nowMilliseconds >= nextWatchTickMilliseconds
+
+internal fun remainingUntilDeadline(nowMilliseconds: U64, deadlineMilliseconds: U64): U64 =
+  if (nowMilliseconds >= deadlineMilliseconds) {
+    0u64
+  } else {
+    deadlineMilliseconds - nowMilliseconds
+  }
+
+internal fun effectiveWaitMilliseconds(baseWaitMilliseconds: U64, buildInFlight: Bool): U64 =
+  if (buildInFlight && baseWaitMilliseconds > ACTIVE_BUILD_POLL_CAP_MS) {
+    ACTIVE_BUILD_POLL_CAP_MS
+  } else {
+    baseWaitMilliseconds
+  }
+
+private fun logLoadOutcome(hostStdio: &mut HrHostStdio, outcome: &LoadStateOutcome) {
+  when (outcome) {
+    LoadStateOutcome.NoSavedState -> {}
+    is LoadStateOutcome.Restored -> {
+      if (outcome.staleFromPreviousGeneration) {
+        logErr(
+          hostStdio,
+          "[hot-reload] notice: restoring saved state from gen #${outcome.fromGeneration} (latest gen #${outcome.previousGeneration})"
+        )
+      }
+    }
+    is LoadStateOutcome.ResetFreshAfterError -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] warning: worker rejected LOAD_STATE (${outcome.message}); starting fresh (--on-load-error=fresh)"
+      )
+    }
+  }
+}
+
+private partial fun buildAndStartWorker(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  buildConfig: &BuildConfig,
+  launchConfig: &LaunchConfig,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): Result<ReloadReport, String> {
+  val buildResult = compileTarget(hostProc, hostFs, buildConfig, clock, network, poller)
+  if (!buildResult.succeeded) {
+    host.recordBuildFailure(buildResult.output)
+    return Err("build failed (${buildResult.elapsedMilliseconds}ms):\n${buildResult.output}")
+  }
+  val reportResult =
+    host.spawnAndHydrate(hostProc, hostStdio, launchConfig, clock, network, poller)
+  when (reportResult) {
+    is Ok -> logLoadOutcome(hostStdio, reportResult.value.loadOutcome)
+    is Err -> {}
+  }
+  reportResult
+}
+
+private partial fun captureStateBeforeBuild(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+) {
+  if (!host.isRunning()) { return }
+  val saveResult = host.saveStateNow(hostProc, hostStdio, clock, network, poller)
+  when (saveResult) {
+    is HostCallResult.Ok -> {
+      val hostStatus = host.status(hostProc)
+      logErr(
+        hostStdio,
+        "[hot-reload] saved ${saveResult.payload.len} byte(s) of worker state (gen #${hostStatus.savedStateGeneration})"
+      )
+    }
+    is HostCallResult.WorkerErr -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] warning: SAVE_STATE returned error: ${saveResult.message}"
+      )
+    }
+    is HostCallResult.Crashed -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] warning: old worker crashed during SAVE_STATE (${formatExitStatus(saveResult.status)})"
+      )
+      if (saveResult.standardErrorText.len > 0u64) {
+        logErr(hostStdio, saveResult.standardErrorText)
+      }
+    }
+    is HostCallResult.TimedOut -> {
+      logErr(hostStdio, "[hot-reload] warning: old worker timed out during SAVE_STATE")
+    }
+    is HostCallResult.NotRunning -> {}
+  }
+}
+
+private fun emitBuildFailure(
+  hostStdio: &mut HrHostStdio,
+  origin: BuildOrigin,
+  errorMessage: &String
+) {
+  when (origin) {
+    BuildOrigin.Watcher -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] worker reload failed (host stays alive):\n$errorMessage"
+      )
+      logOut(hostStdio, "BUILD_ERR ${escapeProtoLine(errorMessage)}")
+    }
+    BuildOrigin.Command -> {
+      logOut(hostStdio, "RELOAD_ERR ${escapeProtoLine(errorMessage)}")
+    }
+  }
+}
+
+private partial fun startWorkerReloadBuild(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  buildConfig: &BuildConfig,
+  origin: BuildOrigin,
+  activeBuild: &mut BuildSlot,
+  buildTracker: &mut WorkerBuildTracker,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+) {
+  // Capture live state BEFORE starting compilation so if compilation fails and the surviving
+  // old worker later traps, the pre-build snapshot remains available for recovery.
+  captureStateBeforeBuild(hostProc, hostStdio, host, clock, network, poller)
+
+  val startMilliseconds = nowMillis(clock)
+  val startedBuild = startBuild(hostProc, hostFs, buildConfig, clock)
+  if (startedBuild == null) {
+    val elapsedMilliseconds = nowMillis(clock) -% startMilliseconds
+    val failureResult = buildSpawnFailureResult(hostProc, elapsedMilliseconds)
+    host.recordBuildFailure(failureResult.output)
+    val errorMessage =
+      "build failed (${failureResult.elapsedMilliseconds}ms):\n${failureResult.output}"
+    emitBuildFailure(hostStdio, origin, errorMessage)
+    return
+  }
+
+  activeBuild = BuildSlot.Running(startedBuild)
+  buildTracker.onBuildStarted(origin)
+}
+
+private partial fun finishWorkerReloadBuild(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  launchConfig: &LaunchConfig,
+  buildResult: &BuildResult,
+  origin: BuildOrigin,
+  buildTracker: &mut WorkerBuildTracker,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+) {
+  if (!buildResult.succeeded) {
+    host.recordBuildFailure(buildResult.output)
+    val errorMessage =
+      "build failed (${buildResult.elapsedMilliseconds}ms):\n${buildResult.output}"
+    emitBuildFailure(hostStdio, origin, errorMessage)
+    buildTracker.onBuildFinished()
+    return
+  }
+
+  logErr(hostStdio, "[hot-reload] recompiled worker in ${buildResult.elapsedMilliseconds}ms")
+
+  // Re-snapshot live state if any `call` executed on the surviving worker while compiling
+  // (unless the user explicitly called `reset-state` during the build).
+  if (buildTracker.shouldResaveBeforeReload() && host.isRunning()) {
+    captureStateBeforeBuild(hostProc, hostStdio, host, clock, network, poller)
+  }
+  buildTracker.onBuildFinished()
+
+  val reportResult =
+    host.reloadBinary(hostProc, hostStdio, launchConfig, clock, network, poller)
+  when (reportResult) {
+    is Ok -> {
+      logLoadOutcome(hostStdio, reportResult.value.loadOutcome)
+      if (origin == BuildOrigin.Watcher) {
+        logErr(
+          hostStdio,
+          "[hot-reload] worker reloaded gen=#${reportResult.value.generation} pid=${reportResult.value.pid} state=${reportResult.value.stateBytes}B"
+        )
+      }
+      logOut(
+        hostStdio,
+        "RELOADED gen=${reportResult.value.generation} state_bytes=${reportResult.value.stateBytes}"
+      )
+    }
+    is Err -> {
+      emitBuildFailure(hostStdio, origin, reportResult.error)
+    }
+  }
+}
+
+private partial fun handleHostCommand(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  buildConfig: &BuildConfig,
+  commandLine: &String,
+  activeBuild: &mut BuildSlot,
+  buildTracker: &mut WorkerBuildTracker,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): Bool {
+  // Strip trailing \r only so intentional whitespace inside `call <payload>` is preserved.
+  val clean =
+    if (commandLine.endsWith("\r")) {
+      commandLine.slice(0u64, commandLine.len - 1u64) ?: ""
+    } else {
+      commandLine.share()
+    }
+  val trimmed = clean.trim()
+  if (trimmed.len == 0u64) { return false }
+
+  if (trimmed == "quit" || trimmed == "exit") {
+    if (activeBuild.isActive()) {
+      activeBuild.cancel(hostProc, clock, network, poller)
+      buildTracker.onBuildFinished()
+    }
+    logOut(hostStdio, "BYE")
+    return true
+  }
+
+  if (trimmed == "status") {
+    val hostStatus = host.status(hostProc)
+    val stateLabel = if (hostStatus.running) { "running" } else { "stopped" }
+    logOut(
+      hostStdio,
+      "STATUS gen=${hostStatus.generation} state=$stateLabel pid=${hostStatus.pid} saved_bytes=${hostStatus.savedStateBytes} saved_gen=${hostStatus.savedStateGeneration}"
+    )
+    return false
+  }
+
+  if (trimmed == "reset-state") {
+    host.resetSavedState()
+    buildTracker.onResetStateDuringBuild()
+    logOut(hostStdio, "STATE_RESET")
+    return false
+  }
+
+  if (trimmed == "reload") {
+    if (activeBuild.isActive()) {
+      buildTracker.onCommandReloadDuringBuild()
+    } else {
+      startWorkerReloadBuild(
+        hostProc,
+        hostFs,
+        hostStdio,
+        host,
+        buildConfig,
+        BuildOrigin.Command,
+        activeBuild,
+        buildTracker,
+        clock,
+        network,
+        poller
+      )
+    }
+    return false
+  }
+
+  if (trimmed == "save") {
+    val saveResult = host.saveStateNow(hostProc, hostStdio, clock, network, poller)
+    when (saveResult) {
+      is HostCallResult.Ok -> {
+        buildTracker.onSaveDuringBuild()
+        val hostStatus = host.status(hostProc)
+        logOut(
+          hostStdio,
+          "SAVED bytes=${saveResult.payload.len} gen=${hostStatus.savedStateGeneration}"
+        )
+      }
+      is HostCallResult.WorkerErr -> logOut(
+        hostStdio,
+        "ERR ${escapeProtoLine(saveResult.message)}"
+      )
+      is HostCallResult.Crashed -> logOut(
+        hostStdio,
+        "CRASH ${formatExitStatus(saveResult.status)} | ${escapeProtoLine(saveResult.standardErrorText.trim())}"
+      )
+      is HostCallResult.TimedOut ->
+        logOut(hostStdio, "TIMEOUT ${escapeProtoLine(saveResult.standardErrorText.trim())}")
+      is HostCallResult.NotRunning ->
+        logOut(hostStdio, "NOT_RUNNING ${escapeProtoLine(saveResult.reason)}")
+    }
+    return false
+  }
+
+  val payloadString =
+    if (clean.startsWith("call ")) {
+      clean.slice(5u64, clean.len) ?: ""
+    } else if (trimmed == "call") {
+      ""
+    } else {
+      trimmed.share()
+    }
+
+  val callResult =
+    host.call(hostProc, hostStdio, payloadString.utf8, clock, network, poller)
+  when (callResult) {
+    is HostCallResult.Ok -> {
+      buildTracker.onCallDuringBuild()
+      val text = fromUtf8Lossy(callResult.payload)
+      logOut(hostStdio, "OK ${escapeProtoLine(text)}")
+    }
+    is HostCallResult.WorkerErr -> {
+      buildTracker.onCallDuringBuild()
+      logOut(hostStdio, "ERR ${escapeProtoLine(callResult.message)}")
+    }
+    is HostCallResult.Crashed -> {
+      logErr(hostStdio, "[hot-reload] worker crashed: ${formatExitStatus(callResult.status)}")
+      if (callResult.standardErrorText.len > 0u64) {
+        logErr(hostStdio, callResult.standardErrorText)
+      }
+      val compact = escapeProtoLine(callResult.standardErrorText.trim())
+      logOut(hostStdio, "CRASH ${formatExitStatus(callResult.status)} | $compact")
+    }
+    is HostCallResult.TimedOut -> {
+      logErr(hostStdio, "[hot-reload] worker timed out")
+      if (callResult.standardErrorText.len > 0u64) {
+        logErr(hostStdio, callResult.standardErrorText)
+      }
+      logOut(hostStdio, "TIMEOUT ${escapeProtoLine(callResult.standardErrorText.trim())}")
+    }
+    is HostCallResult.NotRunning -> {
+      logOut(hostStdio, "NOT_RUNNING ${escapeProtoLine(callResult.reason)}")
+    }
+  }
+  false
+}
+
+private partial fun dispatchPendingCommands(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  host: &mut WorkerHost,
+  buildConfig: &BuildConfig,
+  pendingCommands: &mut PendingCommandQueue,
+  activeBuild: &mut BuildSlot,
+  buildTracker: &mut WorkerBuildTracker,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): Bool {
+  while (
+    network.stopped() == 0u64 &&
+      !buildTracker.isCommandDispatchPaused() &&
+      pendingCommands.hasNext()
+  ) {
+    val nextLine = pendingCommands.popNext()
+    if (nextLine != null) {
+      if (
+        handleHostCommand(
+          hostProc,
+          hostFs,
+          hostStdio,
+          host,
+          buildConfig,
+          nextLine,
+          activeBuild,
+          buildTracker,
+          clock,
+          network,
+          poller
+        )
+      ) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+partial fun runWorkerCliMode(
+  hostProc: &mut HrHostProc,
+  hostFs: &mut HrHostFs,
+  hostStdio: &mut HrHostStdio,
+  config: &WorkerCliConfig,
+  clock: &mut Clock,
+  network: &mut Net
+): U8 {
+  discardU64(network.trapSignals())
+  val poller = network.poller()
+  val watchFilter = defaultWatchFilter()
+  var excludedPaths = stringList()
+  excludedPaths.add(config.build.outputBinary.share())
+  var watcher = watchSessionWith(
+    hostFs,
+    config.build.projectDirectory,
+    config.extraWatch,
+    config.debounceMilliseconds,
+    watchFilter,
+    excludedPaths
+  )
+  flushWatcherWarnings(hostStdio, watcher)
+  logErr(
+    hostStdio,
+    "[hot-reload] mode=worker entry=${config.build.entry} debounce=${config.debounceMilliseconds}ms timeout=${config.callTimeoutMilliseconds}ms"
+  )
+  logWatchedRoots(hostStdio, watcher.watchedRoots())
+
+  var pollEventBuffer = Bytes.zeros(16u64)
+  var host = workerHost(
+    config.callTimeoutMilliseconds,
+    config.graceMilliseconds,
+    config.maximumPayload,
+    config.freshOnLoadError
+  )
+
+  val initialResult = buildAndStartWorker(
+    hostProc,
+    hostFs,
+    hostStdio,
+    host,
+    config.build,
+    config.launch,
+    clock,
+    network,
+    poller
+  )
+  when (initialResult) {
+    is Ok -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] worker ready gen=#${initialResult.value.generation} pid=${initialResult.value.pid}"
+      )
+      logOut(hostStdio, "READY gen=${initialResult.value.generation}")
+    }
+    is Err -> {
+      logErr(
+        hostStdio,
+        "[hot-reload] initial worker start failed (watcher stays alive):\n${initialResult.error}"
+      )
+      logOut(hostStdio, "BUILD_ERR ${escapeProtoLine(initialResult.error)}")
+    }
+  }
+
+  val maximumLineBytes = stdinLineLimitForPayload(config.maximumPayload)
+  var standardInputLineBuffer = stdinLineBuffer(maximumLineBytes)
+  var pendingCommands = pendingCommandQueue()
+  var standardInputOpen = true
+  var scratch = Bytes.zeros(1024u64)
+  var shouldQuit = false
+  var activeBuild = idleBuildSlot()
+  var buildTracker = workerBuildTracker()
+  var nextWatchTickMilliseconds = nowMillis(clock)
+
+  while (network.stopped() == 0u64 && !shouldQuit) {
+    // 1. Advance any in-flight non-blocking build (draining stdout/stderr pipes every step)
+    if (activeBuild.isActive()) {
+      val pollOutcome = activeBuild.pollStep(hostProc, clock)
+      when (pollOutcome) {
+        BuildPollOutcome.Idle -> {}
+        BuildPollOutcome.Running -> {}
+        is BuildPollOutcome.Finished -> {
+          val finishedOrigin = buildTracker.activeOrigin
+          finishWorkerReloadBuild(
+            hostProc,
+            hostStdio,
+            host,
+            config.launch,
+            pollOutcome.result,
+            finishedOrigin,
+            buildTracker,
+            clock,
+            network,
+            poller
+          )
+        }
+      }
+    }
+
+    // 2. Dispatch buffered stdin commands that were paused behind a completed command `reload`
+    //    before starting any background watcher rebuild.
+    if (!buildTracker.isCommandDispatchPaused() && pendingCommands.hasNext()) {
+      if (
+        dispatchPendingCommands(
+          hostProc,
+          hostFs,
+          hostStdio,
+          host,
+          config.build,
+          pendingCommands,
+          activeBuild,
+          buildTracker,
+          clock,
+          network,
+          poller
+        )
+      ) {
+        shouldQuit = true
+        break
+      }
+    }
+
+    // 3. Launch a queued follow-up build if idle (from mid-build `reload` or source edits)
+    if (!activeBuild.isActive()) {
+      val queuedBuild = buildTracker.takeNextPendingBuild()
+      if (queuedBuild != null) {
+        if (queuedBuild.origin == BuildOrigin.Watcher) {
+          logErr(
+            hostStdio,
+            "[hot-reload] change detected (${queuedBuild.triggerPath}), hot-reloading worker..."
+          )
+          watcher.refreshRoots(hostFs)
+          flushWatcherWarnings(hostStdio, watcher)
+        }
+        startWorkerReloadBuild(
+          hostProc,
+          hostFs,
+          hostStdio,
+          host,
+          config.build,
+          queuedBuild.origin,
+          activeBuild,
+          buildTracker,
+          clock,
+          network,
+          poller
+        )
+      }
+    }
+
+    // If a queued command `reload` failed synchronously to spawn, resume dispatching immediately.
+    if (!buildTracker.isCommandDispatchPaused() && pendingCommands.hasNext()) {
+      if (
+        dispatchPendingCommands(
+          hostProc,
+          hostFs,
+          hostStdio,
+          host,
+          config.build,
+          pendingCommands,
+          activeBuild,
+          buildTracker,
+          clock,
+          network,
+          poller
+        )
+      ) {
+        shouldQuit = true
+        break
+      }
+    }
+
+    // 4. Drain any immediately readable worker stderr before waiting
+    host.drainStderr(hostProc, hostStdio)
+
+    // 5. Multiplex stdin + worker stderr during waits (bounded by next watch tick & build poll)
+    val nowBeforeWait = nowMillis(clock)
+    val baseWaitMilliseconds = remainingUntilDeadline(nowBeforeWait, nextWatchTickMilliseconds)
+    val waitMilliseconds = effectiveWaitMilliseconds(baseWaitMilliseconds, activeBuild.isActive())
+    if (standardInputOpen) {
+      val liveHandle = host.currentHandle()
+      val readyMask = hostProc.pollStdinAndStderr(liveHandle ?: 0u64, waitMilliseconds)
+      if (readyMask == HR_ERR) {
+        if (liveHandle == null) {
+          standardInputOpen = false
+          val trailing = standardInputLineBuffer.finishEof()
+          if (trailing != null) {
+            pendingCommands.push(trailing)
+          }
+        } else {
+          sleepMsWith(network, poller, waitMilliseconds, pollEventBuffer)
+        }
+      } else if (readyMask != 0u64 && readyMask != HR_INTR) {
+        if ((readyMask & HR_POLL_STDERR) != 0u64) {
+          host.drainStderr(hostProc, hostStdio)
+        }
+        if ((readyMask & HR_POLL_STDIN) != 0u64) {
+          val bytesRead = hostStdio.stdinPollRead(scratch, 0u64)
+          if (bytesRead == 0u64) {
+            standardInputOpen = false
+            val trailing = standardInputLineBuffer.finishEof()
+            if (trailing != null) {
+              pendingCommands.push(trailing)
+            }
+          } else if (bytesRead != HR_TIMEOUT && bytesRead != HR_ERR && bytesRead != HR_INTR) {
+            var incomingLines = stringList()
+            val overflowed =
+              standardInputLineBuffer.feed(scratch.sub(0u64, bytesRead), incomingLines)
+            if (overflowed) {
+              logErr(
+                hostStdio,
+                "[hot-reload] warning: stdin line exceeded $maximumLineBytes bytes (max-payload=${config.maximumPayload}), discarding oversized line"
+              )
+            }
+            for (i in 0u64 until incomingLines.size()) {
+              pendingCommands.push(incomingLines.at(i))
+            }
+          }
+        }
+      }
+    } else {
+      sleepMsWith(network, poller, waitMilliseconds, pollEventBuffer)
+      host.drainStderr(hostProc, hostStdio)
+    }
+
+    if (!buildTracker.isCommandDispatchPaused() && pendingCommands.hasNext()) {
+      if (
+        dispatchPendingCommands(
+          hostProc,
+          hostFs,
+          hostStdio,
+          host,
+          config.build,
+          pendingCommands,
+          activeBuild,
+          buildTracker,
+          clock,
+          network,
+          poller
+        )
+      ) {
+        shouldQuit = true
+        break
+      }
+    }
+
+    // 6. Rate-limited watch for source changes (only scans when nextWatchTickMilliseconds is due)
+    val nowBeforeTick = nowMillis(clock)
+    if (watchTickDue(nowBeforeTick, nextWatchTickMilliseconds)) {
+      val triggerPathOption = watcher.tick(hostFs, clock)
+      flushWatcherWarnings(hostStdio, watcher)
+      val afterTickMilliseconds = nowMillis(clock)
+      val nextInterval = watcher.pollTimeoutMs(config.pollMilliseconds, afterTickMilliseconds)
+      nextWatchTickMilliseconds = computeDeadlineMs(afterTickMilliseconds, nextInterval)
+
+      if (triggerPathOption != null) {
+        val triggerPath = triggerPathOption
+        if (activeBuild.isActive()) {
+          logErr(
+            hostStdio,
+            "[hot-reload] change detected ($triggerPath) during active build, queuing follow-up rebuild..."
+          )
+          buildTracker.onWatcherTriggerDuringBuild(triggerPath)
+        } else {
+          logErr(hostStdio, "[hot-reload] change detected ($triggerPath), hot-reloading worker...")
+          watcher.refreshRoots(hostFs)
+          flushWatcherWarnings(hostStdio, watcher)
+          startWorkerReloadBuild(
+            hostProc,
+            hostFs,
+            hostStdio,
+            host,
+            config.build,
+            BuildOrigin.Watcher,
+            activeBuild,
+            buildTracker,
+            clock,
+            network,
+            poller
+          )
+        }
+      }
+    }
+  }
+
+  if (activeBuild.isActive()) {
+    activeBuild.cancel(hostProc, clock, network, poller)
+  }
+  val cancelledCommandReloads = buildTracker.cancelAllAndCountCommandReloads()
+  for (i in 0u64 until cancelledCommandReloads) {
+    logOut(hostStdio, "RELOAD_ERR cancelled")
+  }
+  logErr(hostStdio, "[hot-reload] shutting down worker...")
+  host.stopCurrent(hostProc, hostStdio, clock, network, poller)
+  discardU64(network.close(poller))
+  0u8
+}
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+private fun isNoPendingBuild(request: &PendingBuildRequest?): Bool =
+  when (request) {
+    null -> true
+    is Some -> false
+  }
+
+private fun matchesPendingBuild(
+  request: &PendingBuildRequest?,
+  expectedOrigin: BuildOrigin,
+  expectedPath: &String
+): Bool =
+  when (request) {
+    is Some ->
+      request.value.origin == expectedOrigin && request.value.triggerPath == expectedPath
+    null -> false
+  }
+
+test "runner WorkerBuildTracker coordinates mid-build calls, resets, saves, and queued rebuilds" {
+  var tracker = workerBuildTracker()
+  check(!tracker.inFlight)
+  check(!tracker.shouldResaveBeforeReload())
+  val initialPending = tracker.takeNextPendingBuild()
+  check(isNoPendingBuild(initialPending))
+
+  // Starting a watcher build resets dirty/reset flags
+  tracker.onBuildStarted(BuildOrigin.Watcher)
+  check(tracker.inFlight)
+  checkEq(tracker.activeOrigin, BuildOrigin.Watcher)
+  check(!tracker.shouldResaveBeforeReload())
+
+  // Mid-build `call` marks state dirty so `saveStateNow` is re-captured before `reloadBinary`
+  tracker.onCallDuringBuild()
+  check(tracker.shouldResaveBeforeReload())
+
+  // Mid-build explicit `save` clears the dirty flag
+  tracker.onSaveDuringBuild()
+  check(!tracker.shouldResaveBeforeReload())
+
+  // Another mid-build `call` marks dirty again, then `reset-state` suppresses re-save
+  tracker.onCallDuringBuild()
+  check(tracker.shouldResaveBeforeReload())
+  tracker.onResetStateDuringBuild()
+  check(!tracker.shouldResaveBeforeReload())
+
+  // Mid-build edits coalesce to the latest trigger path and wait until the active build finishes
+  tracker.onWatcherTriggerDuringBuild("/proj/src/a.clvr")
+  tracker.onWatcherTriggerDuringBuild("/proj/src/b.clvr")
+  tracker.onCommandReloadDuringBuild()
+  val whileInFlight = tracker.takeNextPendingBuild()
+  check(isNoPendingBuild(whileInFlight))
+
+  // Once the active build completes, pending command reload runs first, then pending watcher rebuild
+  tracker.onBuildFinished()
+  check(!tracker.inFlight)
+  check(!tracker.shouldResaveBeforeReload())
+
+  val firstQueued = tracker.takeNextPendingBuild()
+  check(matchesPendingBuild(firstQueued, BuildOrigin.Command, ""))
+
+  val secondQueued = tracker.takeNextPendingBuild()
+  check(matchesPendingBuild(secondQueued, BuildOrigin.Watcher, "/proj/src/b.clvr"))
+
+  val afterDrain = tracker.takeNextPendingBuild()
+  check(isNoPendingBuild(afterDrain))
+}
+
+test "runner effectiveWaitMilliseconds caps active build waits without distorting idle waits" {
+  checkEq(effectiveWaitMilliseconds(50u64, false), 50u64)
+  checkEq(effectiveWaitMilliseconds(5u64, false), 5u64)
+  checkEq(effectiveWaitMilliseconds(50u64, true), 10u64)
+  checkEq(effectiveWaitMilliseconds(5u64, true), 5u64)
+  checkEq(effectiveWaitMilliseconds(0u64, true), 0u64)
+}
+
+test "runner WorkerBuildTracker pauses command dispatch only for command reloads and counts cancellations" {
+  var tracker = workerBuildTracker()
+  check(!tracker.isCommandDispatchPaused())
+
+  // Background watcher build keeps stdin command dispatch non-blocking
+  tracker.onBuildStarted(BuildOrigin.Watcher)
+  check(!tracker.isCommandDispatchPaused())
+
+  // Explicit `reload` arriving during a watcher build pauses subsequent stdin commands
+  tracker.onCommandReloadDuringBuild()
+  check(tracker.isCommandDispatchPaused())
+
+  // Interrupting while watcher build + pending command reload exists owes 1 RELOAD_ERR cancelled
+  checkEq(tracker.cancelAllAndCountCommandReloads(), 1u64)
+  check(!tracker.inFlight)
+  check(!tracker.isCommandDispatchPaused())
+  checkEq(tracker.cancelAllAndCountCommandReloads(), 0u64)
+
+  // Direct command reload pauses dispatch until finished
+  tracker.onBuildStarted(BuildOrigin.Command)
+  check(tracker.isCommandDispatchPaused())
+  tracker.onCommandReloadDuringBuild()
+  checkEq(tracker.cancelAllAndCountCommandReloads(), 2u64)
+
+  // Cancelling a pure watcher build owes zero command reload errors
+  tracker.onBuildStarted(BuildOrigin.Watcher)
+  checkEq(tracker.cancelAllAndCountCommandReloads(), 0u64)
+}
+
+private fun isNoneLine(value: &String?): Bool =
+  when (value) {
+    null -> true
+    is Some -> false
+  }
+
+test "runner PendingCommandQueue preserves FIFO order and watch tick helpers throttle deadlines" {
+  var queue = pendingCommandQueue()
+  check(!queue.hasNext())
+  checkEq(queue.pendingCount(), 0u64)
+  val initialPop = queue.popNext()
+  check(isNoneLine(initialPop))
+
+  queue.push("call inc")
+  queue.push("reload")
+  queue.push("call get")
+  queue.push("quit")
+  check(queue.hasNext())
+  checkEq(queue.pendingCount(), 4u64)
+  checkEq(queue.popNext() ?: "", "call inc")
+  checkEq(queue.popNext() ?: "", "reload")
+  checkEq(queue.pendingCount(), 2u64)
+  checkEq(queue.popNext() ?: "", "call get")
+  checkEq(queue.popNext() ?: "", "quit")
+  check(!queue.hasNext())
+  val drainedPop = queue.popNext()
+  check(isNoneLine(drainedPop))
+
+  // Rate-limiting helpers for watcher.tick
+  check(!watchTickDue(1010u64, 1050u64))
+  check(watchTickDue(1050u64, 1050u64))
+  check(watchTickDue(1080u64, 1050u64))
+  checkEq(remainingUntilDeadline(1010u64, 1050u64), 40u64)
+  checkEq(remainingUntilDeadline(1050u64, 1050u64), 0u64)
+  checkEq(remainingUntilDeadline(1080u64, 1050u64), 0u64)
+}

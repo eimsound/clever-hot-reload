@@ -1,0 +1,6 @@
+[package]
+name = "hot_reload"
+
+[[bin]]
+name = "clever-hot-reload"
+entry = "src/main.clvr"

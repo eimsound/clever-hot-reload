@@ -1,0 +1,9 @@
+build/
+out/
+target/
+native/target/
+native/Cargo.lock
+.hot-reload/
+*.o
+*.a
+*.proofs.json

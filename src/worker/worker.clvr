@@ -1,0 +1,370 @@
+package hot_reload
+
+import self.protocol.*
+import self.status.{HR_BROKEN, HR_ERR}
+
+// Worker-side runtime for stateful hot-reloaded Clever applications.
+//
+// Applications implement `WorkerHandler` on their state type and invoke either:
+//   - `runWorkerStdio(state, standardIo)` for piped stdin/stdout Workers (linked with `libhr_worker.a` or
+//     `libhr_proc.a` under `--caps=host`; stdout is reserved exclusively for binary frames, stderr
+//     is for logs) — requires only the minimal 2-symbol `HrWorkerStdio` capability, with zero
+//     dependency on `self.proc`, or
+//   - `hot_reload.worker_stream.runWorkerStream(state, reader, readHandle, writer, writeHandle)` for
+//     pure-Clever `std.io.{Read, Write}` streams (`Net`, `MemStream`, etc.).
+
+data HrWorkerStdioModel(val operationCount: U64)
+
+fun HrWorkerStdioModel.step(&mut this, result: U64): U64 {
+  this = HrWorkerStdioModel(this.operationCount +% 1u64)
+  result
+}
+
+fun HrWorkerStdioModel.stdioRead(&mut this, buffer: &mut Bytes): U64 = this.step(0u64)
+fun HrWorkerStdioModel.stdioWrite(&mut this, source: &Bytes): U64 = this.step(source.len)
+
+cap class HrWorkerStdio models HrWorkerStdioModel {
+  @symbol("hr_stdio_read")
+  extern fun stdioRead(&mut this, buffer: &mut Bytes): U64
+
+  @symbol("hr_stdio_write")
+  extern fun stdioWrite(&mut this, source: &Bytes): U64
+}
+
+@derive(Eq, Show)
+enum ResponseOp {
+  Ok,
+  Err
+}
+
+fun responseOpToFrameOp(opcode: ResponseOp): FrameOp =
+  when (opcode) {
+    ResponseOp.Ok -> FrameOp.Ok
+    ResponseOp.Err -> FrameOp.Err
+  }
+
+trait WorkerHandler {
+  fun onHello(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp
+  fun onCall(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp
+  fun onSaveState(&mut this, output: &mut Buf<U8>): ResponseOp
+  fun onLoadState(&mut this, state: &Bytes, output: &mut Buf<U8>): ResponseOp
+}
+
+@derive(Eq, Show)
+data DispatchResult(val opcode: ResponseOp, val payload: Bytes, val shouldStop: Bool)
+
+@derive(Eq, Show)
+enum WorkerExit {
+  Shutdown,
+  Eof,
+  ProtocolError(val error: FrameDecodeError),
+  IoError
+}
+
+// Dispatch a single decoded request frame to `handler`.
+fun <H: WorkerHandler> dispatchFrame(handler: &mut H, frame: &Frame): DispatchResult {
+  var output = Bytes()
+  when (frame.opcode) {
+    FrameOp.Hello -> DispatchResult(handler.onHello(frame.payload, output), output, false)
+    FrameOp.Call -> DispatchResult(handler.onCall(frame.payload, output), output, false)
+    FrameOp.SaveState -> DispatchResult(handler.onSaveState(output), output, false)
+    FrameOp.LoadState -> DispatchResult(handler.onLoadState(frame.payload, output), output, false)
+    FrameOp.Shutdown -> DispatchResult(ResponseOp.Ok, b"bye", true)
+    FrameOp.Ok, FrameOp.Err -> DispatchResult(ResponseOp.Err, b"unsupported opcode", false)
+  }
+}
+
+private fun u32Min(left: U32, right: U32): U32 = if (left < right) { left } else { right }
+
+// Apply HELLO max-payload negotiation to `reply`.
+// When `reply` is an `Ok` response to `FrameOp.Hello`:
+//   - If the peer sent a valid requested max payload in `[MIN_FRAME_PAYLOAD, MAX_NEGOTIATED_PAYLOAD]`,
+//     adopt it directly when `configuredMaximumPayload == null` (default mode) or clamp to
+//     `min(workerCap, requested)` when the caller passed an explicit cap.
+//   - Always construct the authoritative 8-byte response payload
+//     `[version: U32 LE][negotiatedMaximumPayload: U32 LE]`, preserving bytes 0..4 from
+//     `reply.payload` when present (defaulting to `PROTOCOL_VERSION` if `< 4` bytes), so the
+//     limit echoed to the Host always matches `effectiveMaximumPayload` enforced by the Worker.
+internal fun applyHelloNegotiation(
+  request: &Frame,
+  reply: DispatchResult,
+  configuredMaximumPayload: U32?,
+  currentMaximumPayload: U32
+): (DispatchResult, U32) {
+  if (request.opcode != FrameOp.Hello || reply.opcode != ResponseOp.Ok) {
+    return (reply, currentMaximumPayload)
+  }
+  var negotiatedMaximumPayload = currentMaximumPayload
+  val requestedMaximumPayload = decodeHelloMaxPayload(request.payload)
+  if (
+    requestedMaximumPayload != null &&
+      isValidNegotiatedPayload(requestedMaximumPayload)
+  ) {
+    negotiatedMaximumPayload =
+      when (configuredMaximumPayload) {
+        is Some -> u32Min(configuredMaximumPayload.value, requestedMaximumPayload)
+        null -> requestedMaximumPayload
+      }
+  }
+  val responseVersion = decodeHelloVersion(reply.payload) ?: PROTOCOL_VERSION
+  val negotiatedPayload = encodeHelloPayloadWithMax(responseVersion, negotiatedMaximumPayload)
+  (
+    DispatchResult(reply.opcode, negotiatedPayload, reply.shouldStop),
+    negotiatedMaximumPayload
+  )
+}
+
+fun encodeReplyOrErr(
+  reply: &DispatchResult,
+  maximumPayload: U32
+): Result<Bytes, FrameDecodeError> {
+  val wireResult = encodeFrame(responseOpToFrameOp(reply.opcode), reply.payload, maximumPayload)
+  when (wireResult) {
+    is Ok -> wireResult
+    is Err -> {
+      when (wireResult.error) {
+        is FrameDecodeError.PayloadTooLarge -> {
+          val errorMessage = "response payload too large (${reply.payload.len} > $maximumPayload)"
+          encodeFrame(FrameOp.Err, errorMessage.utf8, maximumPayload)
+        }
+        else -> wireResult
+      }
+    }
+  }
+}
+
+// ---- Unbuffered POSIX stdio transport (`HrWorkerStdio` capability) ------------------
+
+// Returns: 0 = full read, 1 = clean EOF before any bytes, 2 = truncated/IO error.
+private partial fun stdioReadExact(
+  standardIo: &mut HrWorkerStdio,
+  requiredBytes: U64,
+  scratch: &mut Bytes,
+  destination: &mut Buf<U8>
+): U64 {
+  if (requiredBytes == 0u64) { return 0u64 }
+  var bytesRead = 0u64
+  while (bytesRead < requiredBytes) {
+    val remaining = requiredBytes - bytesRead
+    val requestedBytes = if (remaining < scratch.len) { remaining } else { scratch.len }
+    val chunkRead = standardIo.stdioRead(scratch.sub(0u64, requestedBytes))
+    if (chunkRead == HR_ERR) { return 2u64 }
+    if (chunkRead == 0u64) {
+      if (bytesRead == 0u64) { return 1u64 }
+      return 2u64
+    }
+    destination.append(scratch.sub(0u64, chunkRead))
+    bytesRead = bytesRead + chunkRead
+  }
+  0u64
+}
+
+// Run Worker loop directly over unbuffered stdin (fd 0) and stdout (fd 1) via `HrWorkerStdio`.
+// Stdout is reserved for binary frames; stderr (fd 2) remains available for logs and
+// `clv_install_trap_report()`.
+partial fun <H: WorkerHandler> runWorkerStdio(
+  handler: &mut H,
+  standardIo: &mut HrWorkerStdio,
+  maximumPayload: U32? = null
+): WorkerExit {
+  var effectiveMaximumPayload = maximumPayload ?: MAX_FRAME_PAYLOAD
+  var scratch = Bytes.zeros(4096u64)
+  var headerBytes = Bytes.withCapacity(FRAME_HEADER_SIZE)
+  while (true) {
+    headerBytes.clear()
+    val headerStatus = stdioReadExact(standardIo, FRAME_HEADER_SIZE, scratch, headerBytes)
+    if (headerStatus == 1u64) { return WorkerExit.Eof }
+    if (headerStatus != 0u64) { return WorkerExit.ProtocolError(FrameDecodeError.TruncatedHeader) }
+
+    val headerResult = decodeHeader(headerBytes, effectiveMaximumPayload)
+    val header =
+      when (headerResult) {
+        is Ok -> headerResult.value
+        is Err -> return WorkerExit.ProtocolError(headerResult.error)
+      }
+
+    var payload = Bytes.withCapacity(header.payloadLength.toU64())
+    val payloadStatus = stdioReadExact(standardIo, header.payloadLength.toU64(), scratch, payload)
+    if (payloadStatus != 0u64) { return WorkerExit.ProtocolError(FrameDecodeError.TruncatedPayload) }
+
+    val request = Frame(header.opcode, payload)
+    val rawReply = dispatchFrame(handler, request)
+    val (reply, nextMaximumPayload) =
+      applyHelloNegotiation(request, rawReply, maximumPayload, effectiveMaximumPayload)
+    effectiveMaximumPayload = nextMaximumPayload
+
+    val wireResult = encodeReplyOrErr(reply, effectiveMaximumPayload)
+    val wireSucceeded =
+      when (wireResult) {
+        is Ok -> {
+          val written = standardIo.stdioWrite(wireResult.value)
+          written != HR_ERR &&
+            written != HR_BROKEN &&
+            written == wireResult.value.len
+        }
+        is Err -> return WorkerExit.ProtocolError(wireResult.error)
+      }
+    if (!wireSucceeded) { return WorkerExit.IoError }
+    if (reply.shouldStop) { return WorkerExit.Shutdown }
+  }
+  WorkerExit.Eof
+}
+
+// ---- Unit tests (zero std.io dependency) --------------------------------------------
+
+private data DispatchCounter(val count: U64)
+
+impl WorkerHandler for DispatchCounter {
+  fun onHello(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    output.append(encodeHelloPayload(PROTOCOL_VERSION))
+    ResponseOp.Ok
+  }
+
+  fun onCall(&mut this, payload: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    if (payload == b"inc") {
+      this = this.copy(count = this.count +% 1u64)
+      output.pushLe64(this.count)
+      return ResponseOp.Ok
+    }
+    output.append(b"unknown")
+    ResponseOp.Err
+  }
+
+  fun onSaveState(&mut this, output: &mut Buf<U8>): ResponseOp {
+    output.pushLe64(this.count)
+    ResponseOp.Ok
+  }
+
+  fun onLoadState(&mut this, state: &Bytes, output: &mut Buf<U8>): ResponseOp {
+    if (state.len != 8u64) {
+      output.append(b"bad len")
+      return ResponseOp.Err
+    }
+    this = this.copy(count = state.loadLe64(0u64))
+    ResponseOp.Ok
+  }
+}
+
+test "worker dispatchFrame handles hello, call, save/load, and shutdown" {
+  var worker = DispatchCounter(7u64)
+  val callReply = dispatchFrame(worker, Frame(FrameOp.Call, b"inc"))
+  checkEq(callReply.opcode, ResponseOp.Ok)
+  checkEq(callReply.payload.loadLe64(0u64), 8u64)
+  check(!callReply.shouldStop)
+
+  val saved = dispatchFrame(worker, Frame(FrameOp.SaveState, Bytes()))
+  checkEq(saved.opcode, ResponseOp.Ok)
+  checkEq(saved.payload.len, 8u64)
+
+  var restoredWorker = DispatchCounter(0u64)
+  val loaded = dispatchFrame(restoredWorker, Frame(FrameOp.LoadState, saved.payload.share()))
+  checkEq(loaded.opcode, ResponseOp.Ok)
+  checkEq(restoredWorker.count, 8u64)
+
+  val shutdownReply = dispatchFrame(restoredWorker, Frame(FrameOp.Shutdown, Bytes()))
+  checkEq(shutdownReply.opcode, ResponseOp.Ok)
+  check(shutdownReply.shouldStop)
+}
+
+test "worker applyHelloNegotiation handles default, clamped, legacy, and out-of-range caps" {
+  // Default mode (null): accepts requested limit directly, including > 16 MiB and small caps
+  val largeRequest =
+    Frame(FrameOp.Hello, encodeHelloPayloadWithMax(PROTOCOL_VERSION, 33_554_432u32))
+  val initialReply = DispatchResult(ResponseOp.Ok, encodeHelloPayload(PROTOCOL_VERSION), false)
+  val (largeReply, largeLimit) =
+    applyHelloNegotiation(largeRequest, initialReply, null, MAX_FRAME_PAYLOAD)
+  checkEq(largeLimit, 33_554_432u32)
+  checkEq(largeReply.payload.len, 8u64)
+  checkEq(decodeHelloVersion(largeReply.payload) ?: 0u32, PROTOCOL_VERSION)
+  checkEq(decodeHelloMaxPayload(largeReply.payload) ?: 0u32, 33_554_432u32)
+
+  // Explicit worker cap: clamps to min(workerCap, requested)
+  val (clampedHighReply, clampedHighLimit) = applyHelloNegotiation(
+    largeRequest,
+    DispatchResult(ResponseOp.Ok, encodeHelloPayload(PROTOCOL_VERSION), false),
+    Some(1024u32),
+    1024u32
+  )
+  checkEq(clampedHighLimit, 1024u32)
+  checkEq(decodeHelloMaxPayload(clampedHighReply.payload) ?: 0u32, 1024u32)
+
+  val smallRequest = Frame(FrameOp.Hello, encodeHelloPayloadWithMax(PROTOCOL_VERSION, 256u32))
+  val (clampedLowReply, clampedLowLimit) = applyHelloNegotiation(
+    smallRequest,
+    DispatchResult(ResponseOp.Ok, encodeHelloPayload(PROTOCOL_VERSION), false),
+    Some(1024u32),
+    1024u32
+  )
+  checkEq(clampedLowLimit, 256u32)
+  checkEq(decodeHelloMaxPayload(clampedLowReply.payload) ?: 0u32, 256u32)
+
+  // Legacy 4-byte HELLO request preserves current limit and appends 4-byte limit
+  val legacyRequest = Frame(FrameOp.Hello, encodeHelloPayload(PROTOCOL_VERSION))
+  val (legacyReply, legacyLimit) = applyHelloNegotiation(
+    legacyRequest,
+    DispatchResult(ResponseOp.Ok, encodeHelloPayload(PROTOCOL_VERSION), false),
+    null,
+    MAX_FRAME_PAYLOAD
+  )
+  checkEq(legacyLimit, MAX_FRAME_PAYLOAD)
+  checkEq(legacyReply.payload.len, 8u64)
+  checkEq(decodeHelloMaxPayload(legacyReply.payload) ?: 0u32, MAX_FRAME_PAYLOAD)
+
+  // Out-of-range requested limit is ignored (< MIN_FRAME_PAYLOAD or > MAX_NEGOTIATED_PAYLOAD)
+  val tooSmallRequest = Frame(FrameOp.Hello, encodeHelloPayloadWithMax(PROTOCOL_VERSION, 16u32))
+  val (ignoredSmallReply, ignoredSmallLimit) = applyHelloNegotiation(
+    tooSmallRequest,
+    DispatchResult(ResponseOp.Ok, encodeHelloPayload(PROTOCOL_VERSION), false),
+    null,
+    MAX_FRAME_PAYLOAD
+  )
+  checkEq(ignoredSmallLimit, MAX_FRAME_PAYLOAD)
+  checkEq(decodeHelloMaxPayload(ignoredSmallReply.payload) ?: 0u32, MAX_FRAME_PAYLOAD)
+
+  // Handler returning an 8-byte payload with a different cap is rewritten to echo the
+  // authoritative negotiated limit while preserving bytes 0..4 (version)
+  val eightByteReply =
+    DispatchResult(ResponseOp.Ok, encodeHelloPayloadWithMax(2u32, 512u32), false)
+  val (authoritativeEightByteReply, authoritativeEightByteLimit) =
+    applyHelloNegotiation(smallRequest, eightByteReply, null, MAX_FRAME_PAYLOAD)
+  checkEq(authoritativeEightByteLimit, 256u32)
+  checkEq(authoritativeEightByteReply.payload.len, 8u64)
+  checkEq(decodeHelloVersion(authoritativeEightByteReply.payload) ?: 0u32, 2u32)
+  checkEq(decodeHelloMaxPayload(authoritativeEightByteReply.payload) ?: 0u32, 256u32)
+
+  // Handler returning >8 bytes is normalized to authoritative 8-byte version + negotiated limit
+  var twelveBytePayload = encodeHelloPayloadWithMax(PROTOCOL_VERSION, 999u32)
+  twelveBytePayload.append(b"meta")
+  val twelveByteReply = DispatchResult(ResponseOp.Ok, twelveBytePayload, false)
+  val (authoritativeTwelveByteReply, authoritativeTwelveByteLimit) =
+    applyHelloNegotiation(smallRequest, twelveByteReply, Some(128u32), 128u32)
+  checkEq(authoritativeTwelveByteLimit, 128u32)
+  checkEq(authoritativeTwelveByteReply.payload.len, 8u64)
+  checkEq(decodeHelloVersion(authoritativeTwelveByteReply.payload) ?: 0u32, PROTOCOL_VERSION)
+  checkEq(decodeHelloMaxPayload(authoritativeTwelveByteReply.payload) ?: 0u32, 128u32)
+
+  // Handler returning 0 bytes defaults version to PROTOCOL_VERSION and echoes negotiated limit
+  val emptyReply = DispatchResult(ResponseOp.Ok, Bytes(), false)
+  val (authoritativeEmptyReply, authoritativeEmptyLimit) =
+    applyHelloNegotiation(smallRequest, emptyReply, null, MAX_FRAME_PAYLOAD)
+  checkEq(authoritativeEmptyLimit, 256u32)
+  checkEq(authoritativeEmptyReply.payload.len, 8u64)
+  checkEq(decodeHelloVersion(authoritativeEmptyReply.payload) ?: 0u32, PROTOCOL_VERSION)
+  checkEq(decodeHelloMaxPayload(authoritativeEmptyReply.payload) ?: 0u32, 256u32)
+
+  // Handler returning 6 bytes preserves version (bytes 0..4) and echoes authoritative negotiated limit
+  val sixByteReply = DispatchResult(ResponseOp.Ok, x"03000000aaaa", false)
+  val (authoritativeSixByteReply, authoritativeSixByteLimit) =
+    applyHelloNegotiation(smallRequest, sixByteReply, null, MAX_FRAME_PAYLOAD)
+  checkEq(authoritativeSixByteLimit, 256u32)
+  checkEq(authoritativeSixByteReply.payload.len, 8u64)
+  checkEq(decodeHelloVersion(authoritativeSixByteReply.payload) ?: 0u32, 3u32)
+  checkEq(decodeHelloMaxPayload(authoritativeSixByteReply.payload) ?: 0u32, 256u32)
+
+  // Non-Ok HELLO reply does not alter limit or rewrite payload
+  val errorReply = DispatchResult(ResponseOp.Err, b"nope", false)
+  val (untouchedReply, untouchedLimit) =
+    applyHelloNegotiation(smallRequest, errorReply, null, MAX_FRAME_PAYLOAD)
+  checkEq(untouchedLimit, MAX_FRAME_PAYLOAD)
+  checkEq(untouchedReply.payload.share(), b"nope")
+}

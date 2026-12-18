@@ -1,0 +1,12 @@
+package hot_reload
+
+// Root re-exports of the `hot_reload` package.
+// Consumers may either import `hot_reload.*` or specific modules such as
+// `hot_reload.protocol.*`, `hot_reload.worker.*`, `hot_reload.watcher.*`, `hot_reload.runner.*`.
+
+public import self.protocol.*
+public import self.worker.*
+public import self.worker_stream.*
+public import self.watcher.*
+public import self.runner.*
+public import self.proc.*

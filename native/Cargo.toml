@@ -1,0 +1,26 @@
+[workspace]
+members = [".", "worker"]
+
+[package]
+name = "hr_proc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+
+[lib]
+name = "hr_proc"
+crate-type = ["staticlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

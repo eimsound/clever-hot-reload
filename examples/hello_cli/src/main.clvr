@@ -1,0 +1,45 @@
+package hello_cli
+
+import std.strings.*
+
+fun greetingVersion(): String = "v1"
+
+private fun discardU64(value: U64) {}
+
+// Pure-Clever CLI example (zero C FFI dependencies) for `clever-hot-reload` air mode.
+// Supports optional `--loop` flag to run as a long-lived process until SIGTERM.
+partial fun main(io: Io): U8 {
+  val (initialOutput, initialError, _, _, _, _, initialNetwork, arguments) = io
+  var standardOutput = initialOutput
+  var standardError = initialError
+  var network = initialNetwork
+
+  var loopMode = false
+  var bannerBuilder = stringBuilder()
+  bannerBuilder.add("hello_cli ")
+  bannerBuilder.add(greetingVersion())
+  for (i in 0u64 until arguments.len()) {
+    val argument = fromUtf8Lossy(arguments.bytes(i))
+    if (argument == "--loop") {
+      loopMode = true
+    } else {
+      bannerBuilder.add(" arg=")
+      bannerBuilder.add(argument)
+    }
+  }
+  val banner = bannerBuilder.build()
+  // Print to stderr as well so piped watchers observe output immediately
+  standardError.println(banner.utf8)
+  standardOutput.println(banner.utf8)
+
+  if (loopMode) {
+    discardU64(network.trapSignals())
+    val poller = network.poller()
+    var eventBuffer = Bytes.zeros(64u64)
+    while (network.stopped() == 0u64) {
+      discardU64(network.wait(poller, eventBuffer, 200u64))
+    }
+    discardU64(network.close(poller))
+  }
+  0u8
+}

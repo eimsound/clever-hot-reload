@@ -1,0 +1,2080 @@
+package hot_reload
+
+import std.strings.*
+import std.path.{pathJoin, pathExtension, pathFileName, pathParent, pathNormalize, pathIsAbsolute}
+import self.proc.{
+  HrHostFs,
+  HR_ERR,
+  HR_PATH_DIR,
+  HR_PATH_FILE,
+  HR_PATH_MISSING,
+  canonicalizePathWithExistingAncestor,
+  nowMillis,
+  osReadFile,
+  osRealpath,
+  osScanTreeInto,
+  stripTrailingSlashes
+}
+
+// Source watcher, `clever.toml` dependency discovery, relative-path filtering, and debouncing.
+//
+// Core logic (manifest parsing, relative path filtering, snapshot parsing/diffing, debouncing)
+// is 100% pure Clever with zero OS capabilities and unit-tested directly under `clever test`.
+
+@derive(Eq, Show)
+data FileStamp(val modifiedNanoseconds: U64, val size: U64)
+
+fun packStamp(modifiedNanoseconds: U64, size: U64): U128 =
+  (modifiedNanoseconds.toU128() << 64u128) | size.toU128()
+
+fun unpackStamp(packedValue: U128): FileStamp =
+  FileStamp((packedValue >> 64u128).truncU64(), packedValue.truncU64())
+
+@derive(Eq, Show)
+data ChangeReport(
+  val changed: Bool,
+  val added: U64,
+  val modified: U64,
+  val removed: U64,
+  val firstPath: String
+)
+
+fun emptyChangeReport(): ChangeReport = ChangeReport(false, 0u64, 0u64, 0u64, "")
+
+fun ChangeReport.total(&this): U64 = this.added +% this.modified +% this.removed
+
+// ---- Single Source of Truth for watched files & pruned subdirectories ---------------
+
+const IGNORED_DIR_NAMES: Array<String, 4> = ["target", "out", "build", "node_modules"]
+const WATCHED_EXTENSIONS: Array<String, 4> = ["clvr", "clvs", "toml", "rs"]
+const WATCHED_EXACT_NAMES: Array<String, 1> = ["clever-toolchain"]
+
+@derive(Eq, Show)
+data WatchFilter(
+  val ignoredDirectories: Bytes,
+  val watchedExtensions: Bytes,
+  val watchedNames: Bytes
+)
+
+private fun encodeWatchIgnoreDirs(): Bytes {
+  var output = Bytes()
+  for (i in 0u64 until IGNORED_DIR_NAMES.len) {
+    output.append(IGNORED_DIR_NAMES[i].utf8)
+    output.push(0u8)
+  }
+  output
+}
+
+private fun encodeWatchExtensions(): Bytes {
+  var output = Bytes()
+  for (i in 0u64 until WATCHED_EXTENSIONS.len) {
+    output.append(WATCHED_EXTENSIONS[i].utf8)
+    output.push(0u8)
+  }
+  output
+}
+
+private fun encodeWatchExactNames(): Bytes {
+  var output = Bytes()
+  for (i in 0u64 until WATCHED_EXACT_NAMES.len) {
+    output.append(WATCHED_EXACT_NAMES[i].utf8)
+    output.push(0u8)
+  }
+  output
+}
+
+fun defaultWatchFilter(): WatchFilter =
+  WatchFilter(encodeWatchIgnoreDirs(), encodeWatchExtensions(), encodeWatchExactNames())
+
+// ---- Relative-path filtering --------------------------------------------------------
+
+private fun nulListHasEntries(list: &Bytes): Bool {
+  for (i in 0u64 until list.len) {
+    if (list[i] != 0u8) { return true }
+  }
+  false
+}
+
+private fun nulListContains(list: &Bytes, needle: &Bytes): Bool {
+  if (list.len == 0u64 || needle.len == 0u64) { return false }
+  var start = 0u64
+  while (start < list.len) decreases (list.len - start) {
+    val end = list.findByte(0u8, start)
+    val tokenLength = end - start
+    if (tokenLength == needle.len) {
+      var matched = true
+      for (j in 0u64 until tokenLength) {
+        if (list[start + j] != needle[j]) {
+          matched = false
+          break
+        }
+      }
+      if (matched) { return true }
+    }
+    start = if (end < list.len) { end + 1u64 } else { list.len }
+  }
+  false
+}
+
+private fun isIgnoredDirNameWith(name: &String, ignoredDirectories: &Bytes): Bool {
+  val nameBytes = name.utf8
+  if (nameBytes.len == 0u64) { return false }
+  if (name == "." || name == "..") { return false }
+  if (nameBytes[0u64] == 46u8) { return true } // hidden dir (.git, .hot-reload, .cache, ...)
+  nulListContains(ignoredDirectories, nameBytes)
+}
+
+// Check whether a file path *relative to a watched root* matches `filter`.
+// Mirrors native `ScanRules`: hidden dirs/files and `~` backup files below the root are always
+// ignored; when both `filter.watchedExtensions` and `filter.watchedNames` are empty, all remaining
+// non-hidden, non-backup files match.
+// Never inspects ancestor directories above the watched root (safe under `~/.hidden/...` etc.).
+fun shouldWatchPathWith(relativePath: &String, filter: &WatchFilter): Bool {
+  val pathBytes = relativePath.utf8
+  if (pathBytes.len == 0u64 || pathBytes[pathBytes.len - 1u64] == 47u8) { return false }
+
+  var start = 0u64
+  for (i in 0u64 until pathBytes.len + 1u64) {
+    if (i == pathBytes.len || pathBytes[i] == 47u8) {
+      if (i > start) {
+        val isLast = i == pathBytes.len
+        val component = relativePath.slice(start, i) ?: ""
+        if (!isLast && isIgnoredDirNameWith(component, filter.ignoredDirectories)) {
+          return false
+        }
+        if (isLast) {
+          val componentBytes = component.utf8
+          if (componentBytes.len == 0u64 || componentBytes[0u64] == 46u8) { return false }
+          if (component.endsWith("~")) { return false }
+        }
+      }
+      start = i + 1u64
+    }
+  }
+
+  val fileName = pathFileName(relativePath) ?: return false
+  val filterFiles =
+    nulListHasEntries(filter.watchedExtensions) || nulListHasEntries(filter.watchedNames)
+  if (!filterFiles) { return true }
+  if (nulListContains(filter.watchedNames, fileName.utf8)) { return true }
+  val extension = pathExtension(relativePath) ?: return false
+  nulListContains(filter.watchedExtensions, extension.utf8)
+}
+
+// Check whether a file path *relative to a watched root* should trigger hot reloads under
+// the default `WatchFilter`.
+fun shouldWatchPath(relativePath: &String): Bool {
+  val filter = defaultWatchFilter()
+  shouldWatchPathWith(relativePath, filter)
+}
+
+// ---- `clever.toml` `[deps]` relative path parser ------------------------------------
+
+// Strip `# ...` comments outside single- or double-quoted strings.
+private fun stripTomlComment(line: &String): String {
+  val lineBytes = line.utf8
+  var inDouble = false
+  var inSingle = false
+  var escaped = false
+  for (i in 0u64 until lineBytes.len) {
+    val currentByte = lineBytes[i]
+    if (inDouble) {
+      if (escaped) {
+        escaped = false
+      } else if (currentByte == 92u8) {
+        escaped = true
+      } else if (currentByte == 34u8) {
+        inDouble = false
+      }
+    } else if (inSingle) {
+      if (currentByte == 39u8) {
+        inSingle = false
+      }
+    } else {
+      if (currentByte == 34u8) {
+        inDouble = true
+      } else if (currentByte == 39u8) {
+        inSingle = true
+      } else if (currentByte == 35u8) {
+        return line.slice(0u64, i) ?: ""
+      }
+    }
+  }
+  line.share()
+}
+
+private fun isIdentByte(byteValue: U8): Bool =
+  (byteValue >= 97u8 && byteValue <= 122u8) ||
+  (byteValue >= 65u8 && byteValue <= 90u8) ||
+  (byteValue >= 48u8 && byteValue <= 57u8) ||
+  byteValue == 95u8 ||
+  byteValue == 45u8
+
+private fun unescapeTomlBasic(bytes: &Bytes, start: U64, end: U64): String? {
+  if (start > end || end > bytes.len) { return null }
+  var output = Bytes.withCapacity(end - start)
+  var i = start
+  while (i < end) decreases (end - i) {
+    val currentByte = bytes[i]
+    if (currentByte == 92u8 && i + 1u64 < end) {
+      val next = bytes[i + 1u64]
+      if (next == 34u8) { // \"
+        output.push(34u8)
+      } else if (next == 92u8) { // \\
+        output.push(92u8)
+      } else if (next == 110u8) { // \n
+        output.push(10u8)
+      } else if (next == 114u8) { // \r
+        output.push(13u8)
+      } else if (next == 116u8) { // \t
+        output.push(9u8)
+      } else {
+        output.push(92u8)
+        output.push(next)
+      }
+      i = i + 2u64
+    } else {
+      output.push(currentByte)
+      i = i + 1u64
+    }
+  }
+  String.fromUtf8(output)
+}
+
+// Extract the quoted string value of `path = "..."` or `path = '...'` from a TOML line,
+// ignoring `path` keys inside single- or double-quoted string literals.
+private fun extractPathValue(line: &String): String? {
+  val lineBytes = line.utf8
+  var i = 0u64
+  var inDouble = false
+  var inSingle = false
+  var escaped = false
+  while (i < lineBytes.len) decreases (lineBytes.len - i) {
+    val currentByte = lineBytes[i]
+    if (inDouble) {
+      if (escaped) {
+        escaped = false
+      } else if (currentByte == 92u8) {
+        escaped = true
+      } else if (currentByte == 34u8) {
+        inDouble = false
+      }
+      i = i + 1u64
+    } else if (inSingle) {
+      if (currentByte == 39u8) {
+        inSingle = false
+      }
+      i = i + 1u64
+    } else if (currentByte == 34u8) {
+      inDouble = true
+      i = i + 1u64
+    } else if (currentByte == 39u8) {
+      inSingle = true
+      i = i + 1u64
+    } else {
+      if (i + 4u64 <= lineBytes.len) {
+        val matchPath =
+          lineBytes[i] == 112u8 &&
+          lineBytes[i + 1u64] == 97u8 &&
+          lineBytes[i + 2u64] == 116u8 &&
+          lineBytes[i + 3u64] == 104u8
+        val boundaryBefore = i == 0u64 || !isIdentByte(lineBytes[i - 1u64])
+        val boundaryAfter = i + 4u64 == lineBytes.len || !isIdentByte(lineBytes[i + 4u64])
+        if (matchPath && boundaryBefore && boundaryAfter) {
+          var j = i + 4u64
+          while (j < lineBytes.len && (lineBytes[j] == 32u8 || lineBytes[j] == 9u8)) decreases (
+            lineBytes.len - j
+          ) {
+            j = j + 1u64
+          }
+          if (j < lineBytes.len && lineBytes[j] == 61u8) { // '='
+            j = j + 1u64
+            while (j < lineBytes.len && (lineBytes[j] == 32u8 || lineBytes[j] == 9u8)) decreases (
+              lineBytes.len - j
+            ) {
+              j = j + 1u64
+            }
+            if (j < lineBytes.len && (lineBytes[j] == 34u8 || lineBytes[j] == 39u8)) { // '"' or '\''
+              val quote = lineBytes[j]
+              val start = j + 1u64
+              var k = start
+              var innerEscaped = false
+              while (k < lineBytes.len) decreases (lineBytes.len - k) {
+                if (quote == 34u8 && innerEscaped) {
+                  innerEscaped = false
+                  k = k + 1u64
+                } else if (quote == 34u8 && lineBytes[k] == 92u8) {
+                  innerEscaped = true
+                  k = k + 1u64
+                } else if (lineBytes[k] == quote) {
+                  break
+                } else {
+                  k = k + 1u64
+                }
+              }
+              if (k < lineBytes.len && k > start) {
+                if (quote == 34u8) {
+                  return unescapeTomlBasic(lineBytes, start, k)
+                }
+                return line.slice(start, k)
+              }
+            }
+          }
+        }
+      }
+      i = i + 1u64
+    }
+  }
+  null
+}
+
+private data TomlSectionEntry(val section: String, val line: String)
+
+// Scan non-empty, comment-stripped TOML lines while tracking the active `[section]` header.
+// `[[array_table]]` headers switch the active section to `"array_table"` so subsequent lines
+// do not inherit a preceding `[deps]` or `[override]` section.
+private fun scanTomlSectionLines(tomlText: &String): Buf<TomlSectionEntry> {
+  var entries = Buf<TomlSectionEntry>()
+  val tomlBytes = tomlText.utf8
+  var section = ""
+  var position = 0u64
+  while (position < tomlBytes.len) decreases (tomlBytes.len - position) {
+    val newlineIndex = tomlBytes.findByte(10u8, position)
+    val lineEnd =
+      if (newlineIndex > position && tomlBytes[newlineIndex - 1u64] == 13u8) {
+        newlineIndex - 1u64
+      } else {
+        newlineIndex
+      }
+    val rawLine = tomlText.slice(position, lineEnd) ?: ""
+    val cleanLine = stripTomlComment(rawLine).trim()
+    val cleanBytes = cleanLine.utf8
+    if (cleanBytes.len > 0u64) {
+      if (cleanLine.startsWith("[") && !cleanLine.startsWith("[[")) {
+        val close = cleanBytes.findByte(93u8, 1u64)
+        if (close < cleanBytes.len) {
+          val rawSection = cleanLine.slice(1u64, close) ?: ""
+          section = rawSection.trim()
+        }
+      } else if (cleanLine.startsWith("[[")) {
+        section = "array_table"
+      } else {
+        entries.push(TomlSectionEntry(section.share(), cleanLine))
+      }
+    }
+    position = if (newlineIndex < tomlBytes.len) { newlineIndex + 1u64 } else { tomlBytes.len }
+  }
+  entries
+}
+
+private fun isDepSection(section: &String): Bool =
+  section == "deps" ||
+  section.startsWith("deps.") ||
+  section == "override" ||
+  section.startsWith("override.")
+
+// Parse all `path = "..."` / `path = '...'` entries inside `[deps]`, `[deps.<name>]`,
+// `[override]`, and `[override.<name>]` sections of `clever.toml`.
+fun parseManifestDepPaths(tomlText: &String): StringList {
+  var output = stringList()
+  val entries = scanTomlSectionLines(tomlText)
+  for (i in 0u64 until entries.len) {
+    if (isDepSection(entries[i].section)) {
+      val extractedPath = extractPathValue(entries[i].line)
+      if (extractedPath != null) {
+        output.add(extractedPath)
+      }
+    }
+  }
+  output
+}
+
+private fun stripOptionalTomlQuotes(rawName: &String): String {
+  val trimmed = rawName.trim()
+  val trimmedBytes = trimmed.utf8
+  if (trimmedBytes.len >= 2u64) {
+    val first = trimmedBytes[0u64]
+    val last = trimmedBytes[trimmedBytes.len - 1u64]
+    if ((first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8)) {
+      return trimmed.slice(1u64, trimmedBytes.len - 1u64) ?: trimmed
+    }
+  }
+  trimmed
+}
+
+private fun isHotReloadPackageName(name: &String): Bool {
+  val unquoted = stripOptionalTomlQuotes(name)
+  unquoted == "hot_reload" || unquoted == "clever_hot_reload"
+}
+
+private fun isHotReloadDepAssignmentKey(key: &String): Bool {
+  val trimmed = key.trim()
+  if (isHotReloadPackageName(trimmed)) { return true }
+  if (trimmed.endsWith(".path")) {
+    val prefix = trimmed.slice(0u64, trimmed.len - 5u64) ?: ""
+    return isHotReloadPackageName(prefix)
+  }
+  false
+}
+
+private fun isHotReloadDepSubtable(section: &String): Bool {
+  if (section.startsWith("deps.")) {
+    val suffix = section.slice(5u64, section.len) ?: ""
+    return isHotReloadPackageName(suffix)
+  }
+  if (section.startsWith("override.")) {
+    val suffix = section.slice(9u64, section.len) ?: ""
+    return isHotReloadPackageName(suffix)
+  }
+  false
+}
+
+private fun extractTomlAssignmentKey(line: &String): String? {
+  val lineBytes = line.utf8
+  var inDouble = false
+  var inSingle = false
+  var escaped = false
+  for (i in 0u64 until lineBytes.len) {
+    val currentByte = lineBytes[i]
+    if (inDouble) {
+      if (escaped) {
+        escaped = false
+      } else if (currentByte == 92u8) {
+        escaped = true
+      } else if (currentByte == 34u8) {
+        inDouble = false
+      }
+    } else if (inSingle) {
+      if (currentByte == 39u8) {
+        inSingle = false
+      }
+    } else if (currentByte == 34u8) {
+      inDouble = true
+    } else if (currentByte == 39u8) {
+      inSingle = true
+    } else if (currentByte == 61u8) {
+      return line.slice(0u64, i)
+    }
+  }
+  null
+}
+
+// Parse `path = "..."` / `path = '...'` entries specifically for `hot_reload` or
+// `clever_hot_reload` inside `[deps]`, `[deps.<name>]`, `[override]`, and `[override.<name>]`
+// sections of `clever.toml` (`[override]` entries take precedence over `[deps]` entries).
+fun parseHotReloadDepPaths(tomlText: &String): StringList {
+  var overridePaths = stringList()
+  var dependencyPaths = stringList()
+  val entries = scanTomlSectionLines(tomlText)
+  for (i in 0u64 until entries.len) {
+    if (entries[i].section == "deps" || entries[i].section == "override") {
+      val key = extractTomlAssignmentKey(entries[i].line)
+      if (key != null && isHotReloadDepAssignmentKey(key)) {
+        val extractedPath = extractPathValue(entries[i].line)
+        if (extractedPath != null) {
+          if (entries[i].section == "override") {
+            overridePaths.add(extractedPath)
+          } else {
+            dependencyPaths.add(extractedPath)
+          }
+        }
+      }
+    } else if (isHotReloadDepSubtable(entries[i].section)) {
+      val extractedPath = extractPathValue(entries[i].line)
+      if (extractedPath != null) {
+        if (entries[i].section.startsWith("override.")) {
+          overridePaths.add(extractedPath)
+        } else {
+          dependencyPaths.add(extractedPath)
+        }
+      }
+    }
+  }
+  for (i in 0u64 until dependencyPaths.size()) {
+    overridePaths.add(dependencyPaths.at(i))
+  }
+  overridePaths
+}
+
+// ---- Recursive dependency discovery across `clever.toml` ----------------------------
+
+// Return whether `candidate` is strictly inside `parentDirectory` and already fully covered
+// when `parentDirectory` is scanned by `fsScanTree` + `shouldWatchPathWith` under `filter`.
+fun isRootCoveredByDirWith(
+  parentDirectory: &String,
+  candidate: &String,
+  candidateIsDirectory: Bool,
+  filter: &WatchFilter
+): Bool {
+  val parent = stripTrailingSlashes(parentDirectory)
+  val normalizedCandidate = stripTrailingSlashes(candidate)
+  val parentBytes = parent.utf8
+  val candidateBytes = normalizedCandidate.utf8
+  if (parentBytes.len == 0u64 || candidateBytes.len == 0u64) { return false }
+  if (parent == normalizedCandidate) { return false }
+
+  var relativeStart = 0u64
+  if (parent == "/") {
+    if (candidateBytes[0u64] != 47u8) { return false }
+    relativeStart = 1u64
+  } else {
+    if (candidateBytes.len <= parentBytes.len) { return false }
+    if (!normalizedCandidate.startsWith(parent)) { return false }
+    if (candidateBytes[parentBytes.len] != 47u8) { return false }
+    relativeStart = parentBytes.len + 1u64
+  }
+
+  while (relativeStart < candidateBytes.len && candidateBytes[relativeStart] == 47u8) decreases (
+    candidateBytes.len - relativeStart
+  ) {
+    relativeStart = relativeStart + 1u64
+  }
+  if (relativeStart >= candidateBytes.len) { return false }
+
+  val relativePath = normalizedCandidate.slice(relativeStart, candidateBytes.len) ?: return false
+  val relativeBytes = relativePath.utf8
+  if (relativeBytes.len == 0u64) { return false }
+
+  var start = 0u64
+  var hasRealComponent = false
+  for (i in 0u64 until relativeBytes.len + 1u64) {
+    if (i == relativeBytes.len || relativeBytes[i] == 47u8) {
+      if (i > start) {
+        val component = relativePath.slice(start, i) ?: ""
+        if (component == "..") { return false }
+        if (component != ".") { hasRealComponent = true }
+        if (candidateIsDirectory && isIgnoredDirNameWith(component, filter.ignoredDirectories)) {
+          return false
+        }
+      }
+      start = i + 1u64
+    }
+  }
+  if (!hasRealComponent) { return false }
+
+  if (candidateIsDirectory) {
+    return true
+  }
+  shouldWatchPathWith(relativePath, filter)
+}
+
+// Return whether `candidate` is strictly inside `parentDirectory` and already fully covered
+// when `parentDirectory` is scanned under `defaultWatchFilter()`.
+fun isRootCoveredByDir(
+  parentDirectory: &String,
+  candidate: &String,
+  candidateIsDirectory: Bool
+): Bool {
+  val filter = defaultWatchFilter()
+  isRootCoveredByDirWith(parentDirectory, candidate, candidateIsDirectory, filter)
+}
+
+// Prune watch roots that are already covered by an existing directory root in `roots`
+// under `filter`. `directoryRoots` lists the entries in `roots` that are directories.
+fun pruneWatchRootsWith(
+  roots: &StringList,
+  directoryRoots: &Set<String>,
+  filter: &WatchFilter
+): StringList {
+  var output = stringList()
+  var seenNormalized = Set<String>()
+  for (i in 0u64 until roots.size()) {
+    val candidate = roots.at(i)
+    val normalizedCandidate = stripTrailingSlashes(candidate)
+    if (normalizedCandidate.len > 0u64 && !seenNormalized.contains(normalizedCandidate)) {
+      val candidateIsDirectory = directoryRoots.contains(candidate)
+      var covered = false
+      for (j in 0u64 until roots.size()) {
+        if (j != i) {
+          val other = roots.at(j)
+          if (
+            directoryRoots.contains(other) &&
+              isRootCoveredByDirWith(other, candidate, candidateIsDirectory, filter)
+          ) {
+            covered = true
+            break
+          }
+        }
+      }
+      if (!covered) {
+        val _ = seenNormalized.add(normalizedCandidate)
+        output.add(candidate.share())
+      }
+    }
+  }
+  output
+}
+
+// Prune watch roots that are already covered by an existing directory root in `roots`
+// under `defaultWatchFilter()`.
+fun pruneWatchRoots(roots: &StringList, directoryRoots: &Set<String>): StringList {
+  val filter = defaultWatchFilter()
+  pruneWatchRootsWith(roots, directoryRoots, filter)
+}
+
+private fun addUniqueRoot(
+  hostFs: &mut HrHostFs,
+  roots: &mut StringList,
+  seen: &mut Set<String>,
+  rawPath: &String
+) {
+  val canonicalPath = osRealpath(hostFs, rawPath)
+  val chosen = if (canonicalPath != null) { canonicalPath } else { rawPath.share() }
+  if (!seen.contains(chosen)) {
+    val _ = seen.add(chosen.share())
+    roots.add(chosen)
+  }
+}
+
+// Discover all watch roots starting from `projectDirectory` plus `extraPaths`,
+// transitively following `[deps]` / `[override]` `path = "..."` entries in `clever.toml`,
+// and then pruning roots already covered by a parent directory root under `filter`.
+partial fun discoverWatchRootsWith(
+  hostFs: &mut HrHostFs,
+  projectDirectory: &String,
+  extraPaths: &StringList,
+  filter: &WatchFilter
+): StringList {
+  var roots = stringList()
+  var seen = Set<String>()
+
+  addUniqueRoot(hostFs, roots, seen, projectDirectory)
+  for (i in 0u64 until extraPaths.size()) {
+    val extraPath = extraPaths.at(i)
+    if (extraPath.len > 0u64) {
+      addUniqueRoot(hostFs, roots, seen, extraPath)
+    }
+  }
+
+  // BFS over discovered directories to transitively read their clever.toml `[deps]`
+  var cursor = 0u64
+  var directoryRoots = Set<String>()
+  while (cursor < roots.size()) {
+    val directory = roots.at(cursor)
+    cursor = cursor + 1u64
+    if (hostFs.fsPathType(directory.utf8) == HR_PATH_DIR) {
+      val _ = directoryRoots.add(directory.share())
+      val manifestPath = pathJoin(directory, "clever.toml")
+      if (hostFs.fsPathType(manifestPath.utf8) == HR_PATH_FILE) {
+        val bytes = osReadFile(hostFs, manifestPath)
+        if (bytes != null) {
+          val text = String.fromUtf8(bytes)
+          if (text != null) {
+            val dependencyPaths = parseManifestDepPaths(text)
+            for (j in 0u64 until dependencyPaths.size()) {
+              val relativePath = dependencyPaths.at(j)
+              val joined = pathJoin(directory, relativePath)
+              if (hostFs.fsPathType(joined.utf8) != HR_PATH_MISSING) {
+                addUniqueRoot(hostFs, roots, seen, joined)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  pruneWatchRootsWith(roots, directoryRoots, filter)
+}
+
+// Discover all watch roots under `defaultWatchFilter()`.
+partial fun discoverWatchRoots(
+  hostFs: &mut HrHostFs,
+  projectDirectory: &String,
+  extraPaths: &StringList
+): StringList {
+  val filter = defaultWatchFilter()
+  discoverWatchRootsWith(hostFs, projectDirectory, extraPaths, filter)
+}
+
+// ---- Excluded path normalization & matching -----------------------------------------
+
+private fun normalizeExcludedPath(hostFs: &mut HrHostFs, rawPath: &String): String {
+  if (rawPath.len == 0u64) { return "" }
+  val canonical = osRealpath(hostFs, rawPath)
+  if (canonical != null) { return stripTrailingSlashes(canonical) }
+  if (pathIsAbsolute(rawPath)) {
+    return canonicalizePathWithExistingAncestor(hostFs, pathNormalize(rawPath))
+  }
+  val absoluteWorkingDirectory = osRealpath(hostFs, ".")
+  if (absoluteWorkingDirectory != null) {
+    val joinedAbsolute = pathNormalize(pathJoin(absoluteWorkingDirectory, rawPath))
+    return canonicalizePathWithExistingAncestor(hostFs, joinedAbsolute)
+  }
+  stripTrailingSlashes(rawPath)
+}
+
+private fun normalizeExcludedPaths(
+  hostFs: &mut HrHostFs,
+  excludedPaths: &StringList
+): Buf<String> {
+  var output = Buf<String>()
+  for (i in 0u64 until excludedPaths.size()) {
+    val rawPath = excludedPaths.at(i)
+    if (rawPath.len > 0u64) {
+      val normalized = normalizeExcludedPath(hostFs, rawPath)
+      if (normalized.len > 0u64) {
+        output.push(normalized)
+      }
+    }
+  }
+  output
+}
+
+private fun bytesStartWithPrefix(
+  candidateBytes: &Bytes,
+  candidateLength: U64,
+  prefixBytes: &Bytes,
+  prefixLength: U64
+): Bool {
+  if (candidateLength < prefixLength) { return false }
+  for (j in 0u64 until prefixLength) {
+    if (candidateBytes[j] != prefixBytes[j]) { return false }
+  }
+  true
+}
+
+// Return whether `candidatePath` matches an entry in `excludedPaths` either exactly
+// or as a descendant under an excluded directory prefix.
+// Operates directly on UTF-8 byte slices without allocating trimmed strings per file.
+fun isPathExcluded(candidatePath: &String, excludedPaths: &Buf<String>): Bool {
+  if (excludedPaths.len == 0u64) { return false }
+  val candidateBytes = candidatePath.utf8
+  var candidateLength = candidateBytes.len
+  while (candidateLength > 1u64 && candidateBytes[candidateLength - 1u64] == 47u8) decreases (
+    candidateLength
+  ) {
+    candidateLength = candidateLength - 1u64
+  }
+  if (candidateLength == 0u64) { return false }
+  for (i in 0u64 until excludedPaths.len) {
+    val excludedBytes = excludedPaths[i].utf8
+    var excludedLength = excludedBytes.len
+    while (excludedLength > 1u64 && excludedBytes[excludedLength - 1u64] == 47u8) decreases (
+      excludedLength
+    ) {
+      excludedLength = excludedLength - 1u64
+    }
+    if (excludedLength > 0u64) {
+      if (excludedLength == 1u64 && excludedBytes[0u64] == 47u8) {
+        if (candidateBytes[0u64] == 47u8) { return true }
+      } else if (
+        candidateLength == excludedLength &&
+          bytesStartWithPrefix(candidateBytes, candidateLength, excludedBytes, excludedLength)
+      ) {
+        return true
+      } else if (
+        candidateLength > excludedLength &&
+          candidateBytes[excludedLength] == 47u8 &&
+          bytesStartWithPrefix(candidateBytes, candidateLength, excludedBytes, excludedLength)
+      ) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// ---- Snapshot scanning & diffing ----------------------------------------------------
+
+// Parse packed relative-path scan buffer from `hostFs.fsScanTree`:
+//   [mtime_ns: u64 LE][size: u64 LE][rel_path_len: u32 LE][rel_path_bytes]
+// Filters ONLY the path relative to `root` using `filter` (so hidden/build ancestor
+// directories never suppress watching), then skips any full path matching `excludedPaths`.
+// When `rel_path_len == 0`, `root` is an explicit single file and is watched unless excluded.
+private fun parseScanBufferWithExcludedBuf(
+  buffer: &Bytes,
+  root: &String,
+  filter: &WatchFilter,
+  excludedPaths: &Buf<String>,
+  output: &mut Map<String, U128>
+) {
+  var position = 0u64
+  while (position + 20u64 <= buffer.len) decreases (buffer.len - position) {
+    val modifiedNanoseconds = buffer.loadLe64(position)
+    val size = buffer.loadLe64(position + 8u64)
+    val pathLength = buffer.loadLe32(position + 16u64).toU64()
+    val pathStart = position + 20u64
+    if (pathLength > buffer.len - pathStart) { break }
+    if (pathLength == 0u64) {
+      // Explicit single-file root (e.g. `-w config.json`)
+      if (!isPathExcluded(root, excludedPaths)) {
+        output.set(root.share(), packStamp(modifiedNanoseconds, size))
+      }
+    } else {
+      val relativeBytes = buffer.sub(pathStart, pathLength).toBuf()
+      val relativePath = String.fromUtf8(relativeBytes)
+      if (relativePath != null && shouldWatchPathWith(relativePath, filter)) {
+        val fullPath = pathJoin(root, relativePath)
+        if (!isPathExcluded(fullPath, excludedPaths)) {
+          output.set(fullPath, packStamp(modifiedNanoseconds, size))
+        }
+      }
+    }
+    position = pathStart + pathLength
+  }
+}
+
+fun parseScanBufferExcluding(
+  buffer: &Bytes,
+  root: &String,
+  filter: &WatchFilter,
+  excludedPaths: &StringList,
+  output: &mut Map<String, U128>
+) {
+  val excludedBuffer = stringListToBuf(excludedPaths)
+  parseScanBufferWithExcludedBuf(buffer, root, filter, excludedBuffer, output)
+}
+
+fun parseScanBufferWith(
+  buffer: &Bytes,
+  root: &String,
+  filter: &WatchFilter,
+  output: &mut Map<String, U128>
+) {
+  val emptyExcluded = Buf<String>()
+  parseScanBufferWithExcludedBuf(buffer, root, filter, emptyExcluded, output)
+}
+
+fun parseScanBuffer(buffer: &Bytes, root: &String, output: &mut Map<String, U128>) {
+  val filter = defaultWatchFilter()
+  parseScanBufferWith(buffer, root, filter, output)
+}
+
+private fun preserveRootEntries(
+  root: &String,
+  previous: &Map<String, U128>,
+  output: &mut Map<String, U128>
+) {
+  val prefix = if (root.endsWith("/")) { root.share() } else { "$root/" }
+  for ((path, stamp) in previous) {
+    if (path == root || path.startsWith(prefix)) {
+      output.set(path.share(), stamp)
+    }
+  }
+}
+
+private const MAX_WATCHER_WARNINGS: U64 = 64u64
+
+private fun scanWarningMessage(root: &String): String =
+  "[hot-reload] warning: scan failed or exceeded 16 MiB for $root; keeping previous snapshot"
+
+private fun suppressedWarningsMessage(suppressedCount: U64): String =
+  if (suppressedCount == 1u64) {
+    "[hot-reload] ... 1 more scan warning suppressed"
+  } else {
+    "[hot-reload] ... $suppressedCount more scan warnings suppressed"
+  }
+
+private fun appendWatcherWarnings(
+  target: &mut Buf<String>,
+  suppressedCount: &mut U64,
+  incoming: &StringList
+) {
+  for (i in 0u64 until incoming.size()) {
+    if (target.len < MAX_WATCHER_WARNINGS) {
+      target.push(incoming.at(i))
+    } else {
+      suppressedCount = suppressedCount +% 1u64
+    }
+  }
+}
+
+private partial fun captureSnapshotWithExcluded(
+  hostFs: &mut HrHostFs,
+  roots: &StringList,
+  previous: &Map<String, U128>,
+  capacityHint: &mut U64,
+  filter: &WatchFilter,
+  excludedPaths: &Buf<String>,
+  warnings: &mut StringList
+): Map<String, U128> {
+  var snapshot = Map<String, U128>()
+  var scanBuffer = Bytes()
+  for (i in 0u64 until roots.size()) {
+    val root = roots.at(i)
+    val bytesWritten = osScanTreeInto(
+      hostFs,
+      root,
+      filter.ignoredDirectories,
+      filter.watchedExtensions,
+      filter.watchedNames,
+      scanBuffer,
+      capacityHint
+    )
+    if (bytesWritten != HR_ERR) {
+      parseScanBufferWithExcludedBuf(
+        scanBuffer.sub(0u64, bytesWritten),
+        root,
+        filter,
+        excludedPaths,
+        snapshot
+      )
+    } else {
+      warnings.add(scanWarningMessage(root))
+      preserveRootEntries(root, previous, snapshot)
+    }
+  }
+  snapshot
+}
+
+// Capture a fresh file-stamp snapshot across all watched roots using an explicit `WatchFilter`.
+// Reuses `capacityHint` across polls to avoid repeated rescans on large trees; if a root scan
+// fails or overflows 16 MiB, records a warning in `warnings` and preserves previous entries for that root.
+partial fun captureSnapshotWith(
+  hostFs: &mut HrHostFs,
+  roots: &StringList,
+  previous: &Map<String, U128>,
+  capacityHint: &mut U64,
+  filter: &WatchFilter,
+  warnings: &mut StringList
+): Map<String, U128> {
+  val emptyExcluded = Buf<String>()
+  captureSnapshotWithExcluded(
+    hostFs,
+    roots,
+    previous,
+    capacityHint,
+    filter,
+    emptyExcluded,
+    warnings
+  )
+}
+
+partial fun captureSnapshot(
+  hostFs: &mut HrHostFs,
+  roots: &StringList,
+  previous: &Map<String, U128>,
+  capacityHint: &mut U64,
+  warnings: &mut StringList
+): Map<String, U128> {
+  val filter = defaultWatchFilter()
+  captureSnapshotWith(hostFs, roots, previous, capacityHint, filter, warnings)
+}
+
+// Scan all roots in `roots` into packed segments `[segmentLength: u64 LE][rawBytes]` in `currentRaw`.
+// Returns `true` if any root scan failed or overflowed 16 MiB.
+private partial fun scanRootsIntoRaw(
+  hostFs: &mut HrHostFs,
+  roots: &Buf<String>,
+  filter: &WatchFilter,
+  scanBuffer: &mut Buf<U8>,
+  currentRaw: &mut Buf<U8>,
+  capacityHint: &mut U64
+): Bool {
+  currentRaw.clear()
+  var hadError = false
+  for (i in 0u64 until roots.len) {
+    val root = roots[i].share()
+    val bytesWritten = osScanTreeInto(
+      hostFs,
+      root,
+      filter.ignoredDirectories,
+      filter.watchedExtensions,
+      filter.watchedNames,
+      scanBuffer,
+      capacityHint
+    )
+    if (bytesWritten == HR_ERR) {
+      hadError = true
+      currentRaw.pushLe64(HR_ERR)
+    } else {
+      currentRaw.pushLe64(bytesWritten)
+      if (bytesWritten > 0u64) {
+        currentRaw.append(scanBuffer.sub(0u64, bytesWritten))
+      }
+    }
+  }
+  hadError
+}
+
+// Parse `currentRaw` segments for `roots` under `filter` and `excludedPaths`, recording warnings
+// and preserving previous entries on scan error, diff against `snapshot`, update `snapshot` on
+// change, and refresh `previousRaw` (restoring the zero-alloc fast path even when an excluded
+// output file changed on disk).
+private fun parseRawAndDiff(
+  roots: &Buf<String>,
+  filter: &WatchFilter,
+  excludedPaths: &Buf<String>,
+  hadError: Bool,
+  snapshot: &mut Map<String, U128>,
+  previousRaw: &mut Buf<U8>,
+  currentRaw: &Buf<U8>,
+  warnings: &mut StringList
+): ChangeReport {
+  var nextSnapshot = Map<String, U128>()
+  var offset = 0u64
+  for (i in 0u64 until roots.len) {
+    val root = roots[i].share()
+    if (offset + 8u64 > currentRaw.len) { break }
+    val segmentLength = currentRaw.loadLe64(offset)
+    offset = offset + 8u64
+    if (segmentLength == HR_ERR) {
+      warnings.add(scanWarningMessage(root))
+      preserveRootEntries(root, snapshot, nextSnapshot)
+    } else if (segmentLength <= currentRaw.len - offset) {
+      parseScanBufferWithExcludedBuf(
+        currentRaw.sub(offset, segmentLength),
+        root,
+        filter,
+        excludedPaths,
+        nextSnapshot
+      )
+      offset = offset + segmentLength
+    }
+  }
+
+  val changeReport = diffSnapshots(snapshot, nextSnapshot)
+  if (changeReport.changed) {
+    snapshot = nextSnapshot
+  }
+  previousRaw.clear()
+  if (!hadError) {
+    previousRaw.append(currentRaw)
+  }
+  changeReport
+}
+
+// Steady-state zero-allocation watch poll: scans into reusable `scanBuffer`/`currentRaw` and
+// skips `Map`/`String` parsing and diffing completely whenever raw scan bytes match `previousRaw`.
+partial fun pollWatchChangesWith(
+  hostFs: &mut HrHostFs,
+  roots: &StringList,
+  snapshot: &mut Map<String, U128>,
+  scanBuffer: &mut Buf<U8>,
+  previousRaw: &mut Buf<U8>,
+  currentRaw: &mut Buf<U8>,
+  capacityHint: &mut U64,
+  filter: &WatchFilter,
+  warnings: &mut StringList
+): ChangeReport {
+  val rootBuffer = stringListToBuf(roots)
+  val hadError = scanRootsIntoRaw(
+    hostFs,
+    rootBuffer,
+    filter,
+    scanBuffer,
+    currentRaw,
+    capacityHint
+  )
+  if (!hadError && previousRaw.len > 0u64 && currentRaw == previousRaw) {
+    return emptyChangeReport()
+  }
+  val emptyExcluded = Buf<String>()
+  parseRawAndDiff(
+    rootBuffer,
+    filter,
+    emptyExcluded,
+    hadError,
+    snapshot,
+    previousRaw,
+    currentRaw,
+    warnings
+  )
+}
+
+partial fun pollWatchChanges(
+  hostFs: &mut HrHostFs,
+  roots: &StringList,
+  snapshot: &mut Map<String, U128>,
+  scanBuffer: &mut Buf<U8>,
+  previousRaw: &mut Buf<U8>,
+  currentRaw: &mut Buf<U8>,
+  capacityHint: &mut U64,
+  warnings: &mut StringList
+): ChangeReport {
+  val filter = defaultWatchFilter()
+  pollWatchChangesWith(
+    hostFs,
+    roots,
+    snapshot,
+    scanBuffer,
+    previousRaw,
+    currentRaw,
+    capacityHint,
+    filter,
+    warnings
+  )
+}
+
+// Diff two snapshots and summarize added / modified / removed files.
+fun diffSnapshots(previous: &Map<String, U128>, current: &Map<String, U128>): ChangeReport {
+  var added = 0u64
+  var modified = 0u64
+  var removed = 0u64
+  var firstPath = ""
+
+  for ((path, stamp) in current) {
+    val old = previous.get(path)
+    if (old == null) {
+      added = added +% 1u64
+      if (firstPath.len == 0u64) { firstPath = path.share() }
+    } else if (old != stamp) {
+      modified = modified +% 1u64
+      if (firstPath.len == 0u64) { firstPath = path.share() }
+    }
+  }
+
+  for ((path, _) in previous) {
+    if (!current.contains(path)) {
+      removed = removed +% 1u64
+      if (firstPath.len == 0u64) { firstPath = path.share() }
+    }
+  }
+
+  val changed = (added +% modified +% removed) > 0u64
+  ChangeReport(changed, added, modified, removed, firstPath)
+}
+
+// ---- Debouncer state machine --------------------------------------------------------
+
+@derive(Eq, Show)
+data Debouncer(
+  val debounceMilliseconds: U64,
+  val pending: Bool,
+  val lastEventMilliseconds: U64,
+  val lastPath: String,
+  val pendingChanges: U64
+)
+
+fun debouncer(debounceMilliseconds: U64): Debouncer =
+  Debouncer(debounceMilliseconds, false, 0u64, "", 0u64)
+
+fun Debouncer.onChange(&mut this, nowMilliseconds: U64, path: &String, count: U64) {
+  this = this.copy(
+    pending = true,
+    lastEventMilliseconds = nowMilliseconds,
+    lastPath = path.share(),
+    pendingChanges = this.pendingChanges +% count
+  )
+}
+
+// Returns true once `debounceMilliseconds` have elapsed since the latest recorded change.
+fun Debouncer.pollReady(&mut this, nowMilliseconds: U64): Bool {
+  if (!this.pending) { return false }
+  if (
+    nowMilliseconds >= this.lastEventMilliseconds &&
+      nowMilliseconds - this.lastEventMilliseconds >= this.debounceMilliseconds
+  ) {
+    this = Debouncer(
+      this.debounceMilliseconds,
+      false,
+      this.lastEventMilliseconds,
+      this.lastPath.share(),
+      0u64
+    )
+    return true
+  }
+  false
+}
+
+// Returns remaining milliseconds until the debounce window fires, `0` if already ready,
+// or `null` when no change is pending.
+fun Debouncer.remainingMs(&this, nowMilliseconds: U64): U64? {
+  if (!this.pending) { return null }
+  if (nowMilliseconds >= this.lastEventMilliseconds) {
+    val elapsed = nowMilliseconds - this.lastEventMilliseconds
+    if (elapsed >= this.debounceMilliseconds) { return 0u64 }
+    return this.debounceMilliseconds - elapsed
+  }
+  this.debounceMilliseconds
+}
+
+// Clamp a base polling interval to any remaining debounce window so polling does not
+// overshoot the debounce deadline.
+fun clampPollTimeout(basePollMilliseconds: U64, remainingMilliseconds: U64?): U64 {
+  val remaining = remainingMilliseconds ?: return basePollMilliseconds
+  if (remaining < basePollMilliseconds) { remaining } else { basePollMilliseconds }
+}
+
+// ---- Encapsulated WatchSession (shared by `air` and `--worker` runners) -------------
+
+private fun stringListToBuf(source: &StringList): Buf<String> {
+  var output = Buf<String>()
+  for (i in 0u64 until source.size()) {
+    output.push(source.at(i))
+  }
+  output
+}
+
+private fun bufToStringList(source: &Buf<String>): StringList {
+  var output = stringList()
+  for (i in 0u64 until source.len) {
+    output.add(source[i].share())
+  }
+  output
+}
+
+private fun mapToSnapEntries(snapshot: &Map<String, U128>): (Buf<String>, Buf<U128>) {
+  var paths = Buf<String>()
+  var stamps = Buf<U128>()
+  for ((path, stamp) in snapshot) {
+    paths.push(path.share())
+    stamps.push(stamp)
+  }
+  (paths, stamps)
+}
+
+private fun snapEntriesToMap(paths: &Buf<String>, stamps: &Buf<U128>): Map<String, U128> {
+  var output = Map<String, U128>()
+  val entryCount = if (paths.len < stamps.len) { paths.len } else { stamps.len }
+  for (i in 0u64 until entryCount) {
+    output.set(paths[i].share(), stamps[i])
+  }
+  output
+}
+
+private partial fun pollWatchChangesBuf(
+  hostFs: &mut HrHostFs,
+  roots: &Buf<String>,
+  snapshotPaths: &mut Buf<String>,
+  snapshotStamps: &mut Buf<U128>,
+  scanBuffer: &mut Buf<U8>,
+  previousRaw: &mut Buf<U8>,
+  currentRaw: &mut Buf<U8>,
+  capacityHint: &mut U64,
+  filter: &WatchFilter,
+  excludedPaths: &Buf<String>,
+  warnings: &mut StringList
+): ChangeReport {
+  val hadError = scanRootsIntoRaw(
+    hostFs,
+    roots,
+    filter,
+    scanBuffer,
+    currentRaw,
+    capacityHint
+  )
+  if (!hadError && previousRaw.len > 0u64 && currentRaw == previousRaw) {
+    return emptyChangeReport()
+  }
+  var snapshot = snapEntriesToMap(snapshotPaths, snapshotStamps)
+  val changeReport = parseRawAndDiff(
+    roots,
+    filter,
+    excludedPaths,
+    hadError,
+    snapshot,
+    previousRaw,
+    currentRaw,
+    warnings
+  )
+  if (changeReport.changed) {
+    val (nextPaths, nextStamps) = mapToSnapEntries(snapshot)
+    snapshotPaths = nextPaths
+    snapshotStamps = nextStamps
+  }
+  changeReport
+}
+
+data WatchSession(
+  val projectDirectory: String,
+  val extraWatch: Buf<String>,
+  val excludedPaths: Buf<String>,
+  val roots: Buf<String>,
+  val snapshotPaths: Buf<String>,
+  val snapshotStamps: Buf<U128>,
+  val scanBuffer: Bytes,
+  val previousRaw: Bytes,
+  val currentRaw: Bytes,
+  val scanCapacity: U64,
+  val debouncer: Debouncer,
+  val ignoredDirectories: Bytes,
+  val watchedExtensions: Bytes,
+  val watchedNames: Bytes,
+  val scanWarnings: Buf<String>,
+  val suppressedWarnings: U64
+)
+
+partial fun watchSessionWith(
+  hostFs: &mut HrHostFs,
+  projectDirectory: &String,
+  extraWatch: &StringList,
+  debounceMilliseconds: U64,
+  filter: &WatchFilter,
+  excludedPaths: &StringList
+): WatchSession {
+  val rootsList = discoverWatchRootsWith(hostFs, projectDirectory, extraWatch, filter)
+  val normalizedExcluded = normalizeExcludedPaths(hostFs, excludedPaths)
+  var scanCapacity = 65536u64
+  val emptySnapshot = Map<String, U128>()
+  var initialWarnings = stringList()
+  val snapshot = captureSnapshotWithExcluded(
+    hostFs,
+    rootsList,
+    emptySnapshot,
+    scanCapacity,
+    filter,
+    normalizedExcluded,
+    initialWarnings
+  )
+  val (snapshotPaths, snapshotStamps) = mapToSnapEntries(snapshot)
+  var storedWarnings = Buf<String>()
+  var suppressedWarnings = 0u64
+  appendWatcherWarnings(storedWarnings, suppressedWarnings, initialWarnings)
+  WatchSession(
+    projectDirectory.share(),
+    stringListToBuf(extraWatch),
+    normalizedExcluded,
+    stringListToBuf(rootsList),
+    snapshotPaths,
+    snapshotStamps,
+    Bytes(),
+    Bytes(),
+    Bytes(),
+    scanCapacity,
+    debouncer(debounceMilliseconds),
+    filter.ignoredDirectories.share(),
+    filter.watchedExtensions.share(),
+    filter.watchedNames.share(),
+    storedWarnings,
+    suppressedWarnings
+  )
+}
+
+partial fun watchSession(
+  hostFs: &mut HrHostFs,
+  projectDirectory: &String,
+  extraWatch: &StringList,
+  debounceMilliseconds: U64
+): WatchSession {
+  val filter = defaultWatchFilter()
+  val emptyExcluded = stringList()
+  watchSessionWith(
+    hostFs,
+    projectDirectory,
+    extraWatch,
+    debounceMilliseconds,
+    filter,
+    emptyExcluded
+  )
+}
+
+fun WatchSession.watchFilter(&this): WatchFilter =
+  WatchFilter(
+    this.ignoredDirectories.share(),
+    this.watchedExtensions.share(),
+    this.watchedNames.share()
+  )
+
+fun WatchSession.watchedRoots(&this): StringList = bufToStringList(this.roots)
+
+fun WatchSession.excludedPathsList(&this): StringList = bufToStringList(this.excludedPaths)
+
+fun WatchSession.hasWarnings(&this): Bool =
+  this.scanWarnings.len > 0u64 || this.suppressedWarnings > 0u64
+
+fun WatchSession.takeWarnings(&mut this): StringList {
+  var collected = bufToStringList(this.scanWarnings)
+  if (this.suppressedWarnings > 0u64) {
+    collected.add(suppressedWarningsMessage(this.suppressedWarnings))
+  }
+  this = WatchSession(
+    this.projectDirectory.share(),
+    this.extraWatch.share(),
+    this.excludedPaths.share(),
+    this.roots.share(),
+    this.snapshotPaths.share(),
+    this.snapshotStamps.share(),
+    this.scanBuffer.share(),
+    this.previousRaw.share(),
+    this.currentRaw.share(),
+    this.scanCapacity,
+    cloneDebouncer(this.debouncer),
+    this.ignoredDirectories.share(),
+    this.watchedExtensions.share(),
+    this.watchedNames.share(),
+    Buf<String>(),
+    0u64
+  )
+  collected
+}
+
+// Compute the next poll/sleep wait bounded by the remaining debounce window.
+fun WatchSession.pollTimeoutMs(&this, pollMilliseconds: U64, nowMilliseconds: U64): U64 =
+  clampPollTimeout(pollMilliseconds, this.debouncer.remainingMs(nowMilliseconds))
+
+private fun cloneDebouncer(source: &Debouncer): Debouncer =
+  Debouncer(
+    source.debounceMilliseconds,
+    source.pending,
+    source.lastEventMilliseconds,
+    source.lastPath.share(),
+    source.pendingChanges
+  )
+
+// Re-discover watch roots (e.g. after `clever.toml` `[deps]` edits) using the session's
+// own `WatchFilter` and recapture the baseline snapshot while honoring `excludedPaths`.
+partial fun WatchSession.refreshRoots(&mut this, hostFs: &mut HrHostFs) {
+  var scanCapacity = this.scanCapacity
+  val extraList = bufToStringList(this.extraWatch)
+  val filter = this.watchFilter()
+  val newRootsList = discoverWatchRootsWith(hostFs, this.projectDirectory, extraList, filter)
+  val previousSnapshot = snapEntriesToMap(this.snapshotPaths, this.snapshotStamps)
+  var refreshWarnings = stringList()
+  val newSnapshot = captureSnapshotWithExcluded(
+    hostFs,
+    newRootsList,
+    previousSnapshot,
+    scanCapacity,
+    filter,
+    this.excludedPaths,
+    refreshWarnings
+  )
+  val (newPaths, newStamps) = mapToSnapEntries(newSnapshot)
+  var storedWarnings = this.scanWarnings.share()
+  var suppressedWarnings = this.suppressedWarnings
+  appendWatcherWarnings(storedWarnings, suppressedWarnings, refreshWarnings)
+  this = WatchSession(
+    this.projectDirectory.share(),
+    this.extraWatch.share(),
+    this.excludedPaths.share(),
+    stringListToBuf(newRootsList),
+    newPaths,
+    newStamps,
+    this.scanBuffer.share(),
+    Bytes(),
+    this.currentRaw.share(),
+    scanCapacity,
+    cloneDebouncer(this.debouncer),
+    this.ignoredDirectories.share(),
+    this.watchedExtensions.share(),
+    this.watchedNames.share(),
+    storedWarnings,
+    suppressedWarnings
+  )
+}
+
+// Poll watched roots once and advance the debouncer.
+// Returns the triggering changed path once the debounce window settles, or `null` otherwise.
+partial fun WatchSession.tick(&mut this, hostFs: &mut HrHostFs, clock: &mut Clock): String? {
+  // Detach reusable buffers from `this` so `rc == 1` preserves zero-allocation steady-state polls.
+  val projectDirectory = this.projectDirectory.share()
+  val extraWatch = this.extraWatch.share()
+  val excludedPaths = this.excludedPaths.share()
+  val roots = this.roots.share()
+  var snapshotPaths = this.snapshotPaths.share()
+  var snapshotStamps = this.snapshotStamps.share()
+  var scanBuffer = this.scanBuffer.share()
+  var previousRaw = this.previousRaw.share()
+  var currentRaw = this.currentRaw.share()
+  var scanCapacity = this.scanCapacity
+  var debouncerState = cloneDebouncer(this.debouncer)
+  val ignoredDirectories = this.ignoredDirectories.share()
+  val watchedExtensions = this.watchedExtensions.share()
+  val watchedNames = this.watchedNames.share()
+  var storedWarnings = this.scanWarnings.share()
+  var suppressedWarnings = this.suppressedWarnings
+
+  this = WatchSession(
+    projectDirectory.share(),
+    extraWatch.share(),
+    excludedPaths.share(),
+    roots.share(),
+    Buf<String>(),
+    Buf<U128>(),
+    Bytes(),
+    Bytes(),
+    Bytes(),
+    scanCapacity,
+    debouncer(debouncerState.debounceMilliseconds),
+    ignoredDirectories.share(),
+    watchedExtensions.share(),
+    watchedNames.share(),
+    Buf<String>(),
+    0u64
+  )
+
+  val filter = WatchFilter(
+    ignoredDirectories.share(),
+    watchedExtensions.share(),
+    watchedNames.share()
+  )
+  var tickWarnings = stringList()
+  val changeReport = pollWatchChangesBuf(
+    hostFs,
+    roots,
+    snapshotPaths,
+    snapshotStamps,
+    scanBuffer,
+    previousRaw,
+    currentRaw,
+    scanCapacity,
+    filter,
+    excludedPaths,
+    tickWarnings
+  )
+  if (tickWarnings.size() > 0u64) {
+    appendWatcherWarnings(storedWarnings, suppressedWarnings, tickWarnings)
+  }
+  val now = nowMillis(clock)
+  if (changeReport.changed) {
+    debouncerState.onChange(now, changeReport.firstPath, changeReport.total())
+  }
+  val ready = debouncerState.pollReady(now)
+  val triggerPath = if (ready) { debouncerState.lastPath.share() } else { "" }
+
+  this = WatchSession(
+    projectDirectory,
+    extraWatch,
+    excludedPaths,
+    roots,
+    snapshotPaths,
+    snapshotStamps,
+    scanBuffer,
+    previousRaw,
+    currentRaw,
+    scanCapacity,
+    debouncerState,
+    ignoredDirectories,
+    watchedExtensions,
+    watchedNames,
+    storedWarnings,
+    suppressedWarnings
+  )
+  if (ready) { triggerPath } else { null }
+}
+
+// ---- Unit tests ---------------------------------------------------------------------
+
+test "watcher manifest dependency parser extracts relative paths" {
+  val sample =
+    "[package]\nname = \"demo_app\"\n\n[deps]\n# commented_out = { path = \"../ignored\" }\nhot_reload = { path = \"../clever-hot-reload\" }\n\"util.core\" = { path = '../../shared/core', hash = \"sha256:abc\" }\nremote = { git = \"https://example.com/repo.git\", rev = \"main\" }\n\n[deps.subpkg]\npath = \"../sub_table_dep\"\n\n[override]\nextra = { path = \"../extra_override\" }\n\n[[bin]]\nname = \"app\"\nentry = \"src/main.clvr\"\n"
+  val dependencies = parseManifestDepPaths(sample)
+  checkEq(dependencies.size(), 4u64)
+  checkEq(dependencies.at(0u64), "../clever-hot-reload")
+  checkEq(dependencies.at(1u64), "../../shared/core")
+  checkEq(dependencies.at(2u64), "../sub_table_dep")
+  checkEq(dependencies.at(3u64), "../extra_override")
+
+  // parseHotReloadDepPaths shares section parsing and orders [override] ahead of [deps]
+  val hotReloadSample =
+    "[deps]\nother = { path = \"../other\" }\nhot_reload = { path = \"../dep-hr\" }\n\n[deps.clever_hot_reload]\npath = \"../sub-hr\"\n\n[override]\n\"hot_reload\".path = \"../override-hr\"\n\n[override.clever_hot_reload]\npath = \"../override-sub-hr\"\n\n[[bin]]\nhot_reload = { path = \"../ignored-in-bin\" }\n"
+  val hotReloadPaths = parseHotReloadDepPaths(hotReloadSample)
+  checkEq(hotReloadPaths.size(), 4u64)
+  checkEq(hotReloadPaths.at(0u64), "../override-hr")
+  checkEq(hotReloadPaths.at(1u64), "../override-sub-hr")
+  checkEq(hotReloadPaths.at(2u64), "../dep-hr")
+  checkEq(hotReloadPaths.at(3u64), "../sub-hr")
+}
+
+test "watcher manifest parser ignores path inside quoted strings and unescapes basic strings" {
+  val sample =
+    "[deps]\nremote1 = { url = \"https://example.com?path='fake1'\" }\nremote2 = { url = \"https://example.com?path=\\\"fake2\\\"\" }\nremote3 = { note = 'path = \"../fake3\"' }\nreal_after_dq = { note = \"escaped \\\"path = '../fake4'\\\" and bs \\\\\", path = \"../after_dq\" }\nreal_after_sq = { note = 'path = \"../fake5\" \\', path = '../after_sq' }\nbasic_esc = { path = \"../dir\\\\sub\\\"q\\t1\\n2\\r3\" }\nliteral_verbatim = { path = '../dir\\\\sub\\\"q\\t1\\n2' }\n"
+  val dependencies = parseManifestDepPaths(sample)
+  checkEq(dependencies.size(), 4u64)
+  checkEq(dependencies.at(0u64), "../after_dq")
+  checkEq(dependencies.at(1u64), "../after_sq")
+  checkEq(dependencies.at(2u64), "../dir\\sub\"q\t1\n2\r3")
+  checkEq(dependencies.at(3u64), "../dir\\\\sub\\\"q\\t1\\n2")
+}
+
+test "watcher nested root coverage and deduplication" {
+  // Direct coverage checks
+  check(isRootCoveredByDir("/app", "/app/subpkg", true))
+  check(isRootCoveredByDir("/app/", "/app/subpkg/", true))
+  check(isRootCoveredByDir("/", "/app/subpkg", true))
+  check(!isRootCoveredByDir("/app", "/app", true))
+  check(!isRootCoveredByDir("/app", "/app2", true))
+  check(!isRootCoveredByDir("/app", "/app2/subpkg", true))
+  check(!isRootCoveredByDir("/app", "/app/build/subpkg", true))
+  check(!isRootCoveredByDir("/app", "/app/.hidden/subpkg", true))
+  check(!isRootCoveredByDir("/app", "/app/src/target/dep", true))
+  check(!isRootCoveredByDir("/app", "/app/build", true))
+  check(!isRootCoveredByDir("/app", "/app/../other", true))
+  check(!isRootCoveredByDir("/", "/build/subpkg", true))
+
+  // Single-file coverage checks
+  check(isRootCoveredByDir("/app", "/app/src/main.clvr", false))
+  check(isRootCoveredByDir("/app", "/app/clever.toml", false))
+  check(!isRootCoveredByDir("/app", "/app/config.json", false))
+  check(!isRootCoveredByDir("/app", "/app/build/gen.clvr", false))
+  check(!isRootCoveredByDir("/app", "/app/.hidden.clvr", false))
+  check(!isRootCoveredByDir("/app", "/app/../other/main.clvr", false))
+
+  // Full pruning across mixed dirs and explicit single-file roots
+  var roots = stringList()
+  var directories = Set<String>()
+
+  roots.add("/app")
+  check(directories.add("/app"))
+  roots.add("/app/subpkg")
+  check(directories.add("/app/subpkg"))
+  roots.add("/app2")
+  check(directories.add("/app2"))
+  roots.add("/app/build/subpkg")
+  check(directories.add("/app/build/subpkg"))
+  roots.add("/app/build/subpkg/inner")
+  check(directories.add("/app/build/subpkg/inner"))
+  roots.add("/app/.hidden/subpkg")
+  check(directories.add("/app/.hidden/subpkg"))
+  roots.add("/app/src/main.clvr")
+  roots.add("/app/config.json")
+  roots.add("/app/build/gen.clvr")
+
+  val pruned = pruneWatchRoots(roots, directories)
+  checkEq(pruned.size(), 6u64)
+  checkEq(pruned.at(0u64), "/app")
+  checkEq(pruned.at(1u64), "/app2")
+  checkEq(pruned.at(2u64), "/app/build/subpkg")
+  checkEq(pruned.at(3u64), "/app/.hidden/subpkg")
+  checkEq(pruned.at(4u64), "/app/config.json")
+  checkEq(pruned.at(5u64), "/app/build/gen.clvr")
+
+  // Child listed before parent is still pruned in favor of parent
+  var reversedRoots = stringList()
+  var reversedDirectories = Set<String>()
+  reversedRoots.add("/app/subpkg")
+  check(reversedDirectories.add("/app/subpkg"))
+  reversedRoots.add("/app")
+  check(reversedDirectories.add("/app"))
+  val reversedPruned = pruneWatchRoots(reversedRoots, reversedDirectories)
+  checkEq(reversedPruned.size(), 1u64)
+  checkEq(reversedPruned.at(0u64), "/app")
+}
+
+test "watcher path filtering ignores build artifacts and hidden dirs" {
+  check(shouldWatchPath("src/main.clvr"))
+  check(shouldWatchPath("../cuju/src/core.clvr"))
+  check(shouldWatchPath("clever.toml"))
+  check(shouldWatchPath("native/src/lib.rs"))
+  check(!shouldWatchPath(".git/HEAD"))
+  check(!shouldWatchPath("src/.git/config.toml"))
+  check(!shouldWatchPath("target/debug/app.clvr"))
+  check(!shouldWatchPath("out/app.clvr"))
+  check(!shouldWatchPath("build/app.clvr"))
+  check(!shouldWatchPath("src/.hidden.clvr"))
+  check(!shouldWatchPath("src/main.clvr~"))
+  check(!shouldWatchPath("README.md"))
+}
+
+test "watcher parseScanBuffer allows hidden and build ancestor roots" {
+  var buffer = Bytes()
+  val firstRelativePath = "src/main.clvr"
+  buffer.pushLe64(12345u64)
+  buffer.pushLe64(99u64)
+  buffer.pushLe32(firstRelativePath.len.truncU32())
+  buffer.append(firstRelativePath.utf8)
+
+  val secondRelativePath = "target/ignored.clvr"
+  buffer.pushLe64(12345u64)
+  buffer.pushLe64(50u64)
+  buffer.pushLe32(secondRelativePath.len.truncU32())
+  buffer.append(secondRelativePath.utf8)
+
+  var snapshot = Map<String, U128>()
+  val hiddenRoot = "/workspace/.hidden/worktrees/build/app"
+  parseScanBuffer(buffer, hiddenRoot, snapshot)
+  checkEq(snapshot.len, 1u64)
+  check(snapshot.contains("/workspace/.hidden/worktrees/build/app/src/main.clvr"))
+  check(!snapshot.contains("/workspace/.hidden/worktrees/build/app/target/ignored.clvr"))
+
+  // Explicit single-file root with non-Clever extension is still watched
+  var singleFileBuffer = Bytes()
+  singleFileBuffer.pushLe64(777u64)
+  singleFileBuffer.pushLe64(42u64)
+  singleFileBuffer.pushLe32(0u32)
+  parseScanBuffer(singleFileBuffer, "/workspace/.hidden/config.json", snapshot)
+  check(snapshot.contains("/workspace/.hidden/config.json"))
+}
+
+test "watcher snapshot diff detects added, modified, and removed files" {
+  var previous = Map<String, U128>()
+  previous.set("src/a.clvr", packStamp(100u64, 10u64))
+  previous.set("src/b.clvr", packStamp(200u64, 20u64))
+
+  var current = Map<String, U128>()
+  current.set("src/a.clvr", packStamp(100u64, 10u64)) // unchanged
+  current.set("src/b.clvr", packStamp(250u64, 25u64)) // modified
+  current.set("src/c.clvr", packStamp(300u64, 30u64)) // added
+
+  val firstReport = diffSnapshots(previous, current)
+  check(firstReport.changed)
+  checkEq(firstReport.added, 1u64)
+  checkEq(firstReport.modified, 1u64)
+  checkEq(firstReport.removed, 0u64)
+
+  val _ = current.remove("src/a.clvr")
+  val secondReport = diffSnapshots(previous, current)
+  checkEq(secondReport.removed, 1u64)
+
+  val unchangedReport = diffSnapshots(previous, previous)
+  check(!unchangedReport.changed)
+  checkEq(unchangedReport.total(), 0u64)
+}
+
+test "watcher debouncer coalesces rapid changes" {
+  var debouncerState = debouncer(150u64)
+  check(!debouncerState.pollReady(100u64))
+
+  debouncerState.onChange(1000u64, "src/a.clvr", 1u64)
+  check(!debouncerState.pollReady(1050u64))
+  check(!debouncerState.pollReady(1149u64))
+
+  // Second rapid edit pushes the window out
+  debouncerState.onChange(1120u64, "src/b.clvr", 1u64)
+  check(!debouncerState.pollReady(1200u64))
+  check(!debouncerState.pollReady(1269u64))
+
+  // Fires once quiet for >= 150ms
+  check(debouncerState.pollReady(1270u64))
+  checkEq(debouncerState.lastPath.share(), "src/b.clvr")
+  // Does not fire a second time without new changes
+  check(!debouncerState.pollReady(1500u64))
+}
+
+test "watcher debouncer remainingMs and clampPollTimeout align poll waits with debounce deadline" {
+  var debouncerState = debouncer(150u64)
+  val initialRemaining = debouncerState.remainingMs(1000u64)
+  check(if (initialRemaining == null) { true } else { false })
+  checkEq(clampPollTimeout(50u64, debouncerState.remainingMs(1000u64)), 50u64)
+
+  debouncerState.onChange(1000u64, "src/a.clvr", 1u64)
+  checkEq(debouncerState.remainingMs(1020u64) ?: 999u64, 130u64)
+  checkEq(clampPollTimeout(50u64, debouncerState.remainingMs(1020u64)), 50u64)
+
+  checkEq(debouncerState.remainingMs(1135u64) ?: 999u64, 15u64)
+  checkEq(clampPollTimeout(50u64, debouncerState.remainingMs(1135u64)), 15u64)
+
+  checkEq(debouncerState.remainingMs(1150u64) ?: 999u64, 0u64)
+  checkEq(clampPollTimeout(50u64, debouncerState.remainingMs(1150u64)), 0u64)
+
+  checkEq(debouncerState.remainingMs(1200u64) ?: 999u64, 0u64)
+  checkEq(clampPollTimeout(50u64, debouncerState.remainingMs(1200u64)), 0u64)
+}
+
+test "watcher defaultWatchFilter encodes SSOT ignore dirs, extensions, and exact names" {
+  val filter = defaultWatchFilter()
+  checkEq(filter.ignoredDirectories.share(), b"target\x00out\x00build\x00node_modules\x00")
+  checkEq(filter.watchedExtensions.share(), b"clvr\x00clvs\x00toml\x00rs\x00")
+  checkEq(filter.watchedNames.share(), b"clever-toolchain\x00")
+  check(shouldWatchPath("clever-toolchain"))
+}
+
+test "watcher shouldWatchPathWith and parseScanBufferWith honor custom WatchFilter" {
+  // Custom extension & exact name, un-ignoring `target/` while ignoring `vendor/`
+  val custom = WatchFilter(b"vendor\x00", b"json\x00md\x00", b"Makefile\x00")
+  check(shouldWatchPathWith("config/app.json", custom))
+  check(shouldWatchPathWith("docs/guide.md", custom))
+  check(shouldWatchPathWith("target/generated.json", custom))
+  check(shouldWatchPathWith("Makefile", custom))
+  check(!shouldWatchPathWith("src/main.clvr", custom))
+  check(!shouldWatchPathWith("vendor/dep.json", custom))
+  check(!shouldWatchPathWith(".git/config.json", custom))
+  check(!shouldWatchPathWith("config/.secret.json", custom))
+  check(!shouldWatchPathWith("config/app.json~", custom))
+
+  // Empty file filter lists match all non-hidden, non-backup files while honoring ignoredDirectories
+  val allFiles = WatchFilter(b"dist\x00", b"", b"")
+  check(shouldWatchPathWith("README.md", allFiles))
+  check(shouldWatchPathWith("target/notes", allFiles))
+  check(shouldWatchPathWith("src/main.clvr", allFiles))
+  check(!shouldWatchPathWith("dist/bundle.js", allFiles))
+  check(!shouldWatchPathWith(".hidden/file.txt", allFiles))
+  check(!shouldWatchPathWith("src/.env", allFiles))
+  check(!shouldWatchPathWith("src/notes~", allFiles))
+
+  // parseScanBufferWith applies the passed WatchFilter rather than default constants
+  var buffer = Bytes()
+  val firstPath = "target/app.json"
+  buffer.pushLe64(100u64)
+  buffer.pushLe64(10u64)
+  buffer.pushLe32(firstPath.len.truncU32())
+  buffer.append(firstPath.utf8)
+
+  val secondPath = "src/main.clvr"
+  buffer.pushLe64(200u64)
+  buffer.pushLe64(20u64)
+  buffer.pushLe32(secondPath.len.truncU32())
+  buffer.append(secondPath.utf8)
+
+  val thirdPath = "vendor/skip.json"
+  buffer.pushLe64(300u64)
+  buffer.pushLe64(30u64)
+  buffer.pushLe32(thirdPath.len.truncU32())
+  buffer.append(thirdPath.utf8)
+
+  val fourthPath = "README.md"
+  buffer.pushLe64(400u64)
+  buffer.pushLe64(40u64)
+  buffer.pushLe32(fourthPath.len.truncU32())
+  buffer.append(fourthPath.utf8)
+
+  var customSnapshot = Map<String, U128>()
+  parseScanBufferWith(buffer, "/proj", custom, customSnapshot)
+  checkEq(customSnapshot.len, 2u64)
+  check(customSnapshot.contains("/proj/target/app.json"))
+  check(customSnapshot.contains("/proj/README.md"))
+  check(!customSnapshot.contains("/proj/src/main.clvr"))
+  check(!customSnapshot.contains("/proj/vendor/skip.json"))
+
+  var allFilesSnapshot = Map<String, U128>()
+  parseScanBufferWith(buffer, "/proj", allFiles, allFilesSnapshot)
+  checkEq(allFilesSnapshot.len, 4u64)
+  check(allFilesSnapshot.contains("/proj/target/app.json"))
+  check(allFilesSnapshot.contains("/proj/src/main.clvr"))
+  check(allFilesSnapshot.contains("/proj/vendor/skip.json"))
+  check(allFilesSnapshot.contains("/proj/README.md"))
+}
+
+test "watcher parseRawAndDiff collects scan failure warnings without stdio capability" {
+  var roots = Buf<String>()
+  roots.push("/proj/failed_root")
+
+  var snapshot = Map<String, U128>()
+  snapshot.set("/proj/failed_root/src/main.clvr", packStamp(500u64, 42u64))
+
+  var previousRaw = Bytes()
+  previousRaw.pushLe64(1u64)
+
+  var currentRaw = Bytes()
+  currentRaw.pushLe64(HR_ERR)
+
+  var warnings = stringList()
+  val filter = defaultWatchFilter()
+  val emptyExcluded = Buf<String>()
+  val report = parseRawAndDiff(
+    roots,
+    filter,
+    emptyExcluded,
+    true,
+    snapshot,
+    previousRaw,
+    currentRaw,
+    warnings
+  )
+
+  check(!report.changed)
+  checkEq(warnings.size(), 1u64)
+  checkEq(
+    warnings.at(0u64),
+    "[hot-reload] warning: scan failed or exceeded 16 MiB for /proj/failed_root; keeping previous snapshot"
+  )
+  check(snapshot.contains("/proj/failed_root/src/main.clvr"))
+  checkEq(previousRaw.len, 0u64)
+}
+
+test "watcher warning buffer caps entries and emits suppression summary" {
+  var storedWarnings = Buf<String>()
+  var suppressedCount = 0u64
+  var incoming = stringList()
+  for (i in 0u64 until 70u64) {
+    incoming.add("warning-$i")
+  }
+  appendWatcherWarnings(storedWarnings, suppressedCount, incoming)
+  checkEq(storedWarnings.len, MAX_WATCHER_WARNINGS)
+  checkEq(suppressedCount, 6u64)
+
+  val filter = defaultWatchFilter()
+  var session = WatchSession(
+    "/proj",
+    Buf<String>(),
+    Buf<String>(),
+    Buf<String>(),
+    Buf<String>(),
+    Buf<U128>(),
+    Bytes(),
+    Bytes(),
+    Bytes(),
+    65536u64,
+    debouncer(100u64),
+    filter.ignoredDirectories.share(),
+    filter.watchedExtensions.share(),
+    filter.watchedNames.share(),
+    storedWarnings,
+    suppressedCount
+  )
+  check(session.hasWarnings())
+  val taken = session.takeWarnings()
+  checkEq(taken.size(), MAX_WATCHER_WARNINGS + 1u64)
+  checkEq(taken.at(0u64), "warning-0")
+  checkEq(taken.at(MAX_WATCHER_WARNINGS - 1u64), "warning-63")
+  checkEq(taken.at(MAX_WATCHER_WARNINGS), "[hot-reload] ... 6 more scan warnings suppressed")
+  check(!session.hasWarnings())
+  checkEq(session.takeWarnings().size(), 0u64)
+}
+
+private fun appendScanRecord(
+  buffer: &mut Buf<U8>,
+  modifiedNanoseconds: U64,
+  size: U64,
+  relativePath: &String
+) {
+  buffer.pushLe64(modifiedNanoseconds)
+  buffer.pushLe64(size)
+  buffer.pushLe32(relativePath.len.truncU32())
+  buffer.append(relativePath.utf8)
+}
+
+test "watcher isRootCoveredByDirWith and pruneWatchRootsWith honor custom WatchFilter" {
+  // Custom filter: ignore `vendor/` (NOT `target/` or `build/`), watch `.json`/`.md` and `Makefile`
+  val custom = WatchFilter(b"vendor\x00", b"json\x00md\x00", b"Makefile\x00")
+
+  // Directory coverage respects custom ignoredDirectories rather than default constants
+  check(isRootCoveredByDirWith("/app", "/app/target/subpkg", true, custom))
+  check(isRootCoveredByDirWith("/app", "/app/build/subpkg", true, custom))
+  check(!isRootCoveredByDirWith("/app", "/app/vendor/subpkg", true, custom))
+  check(!isRootCoveredByDirWith("/app", "/app/.hidden/subpkg", true, custom))
+
+  // File coverage respects custom watchedExtensions & watchedNames
+  check(isRootCoveredByDirWith("/app", "/app/config.json", false, custom))
+  check(isRootCoveredByDirWith("/app", "/app/Makefile", false, custom))
+  check(isRootCoveredByDirWith("/app", "/app/target/gen.json", false, custom))
+  check(!isRootCoveredByDirWith("/app", "/app/src/main.clvr", false, custom))
+  check(!isRootCoveredByDirWith("/app", "/app/vendor/config.json", false, custom))
+
+  // pruneWatchRootsWith applies the custom WatchFilter rather than defaultWatchFilter()
+  var roots = stringList()
+  var directories = Set<String>()
+  roots.add("/app")
+  check(directories.add("/app"))
+  roots.add("/app/target/subpkg")
+  check(directories.add("/app/target/subpkg"))
+  roots.add("/app/vendor/subpkg")
+  check(directories.add("/app/vendor/subpkg"))
+  roots.add("/app/config.json")
+  roots.add("/app/Makefile")
+  roots.add("/app/src/main.clvr")
+
+  val pruned = pruneWatchRootsWith(roots, directories, custom)
+  checkEq(pruned.size(), 3u64)
+  checkEq(pruned.at(0u64), "/app")
+  checkEq(pruned.at(1u64), "/app/vendor/subpkg")
+  checkEq(pruned.at(2u64), "/app/src/main.clvr")
+
+  // All-files custom filter covers arbitrary non-hidden files while respecting its own ignore dir
+  val allFiles = WatchFilter(b"dist\x00", b"", b"")
+  check(isRootCoveredByDirWith("/app", "/app/app_binary", false, allFiles))
+  check(isRootCoveredByDirWith("/app", "/app/target/dep", true, allFiles))
+  check(!isRootCoveredByDirWith("/app", "/app/dist/dep", true, allFiles))
+
+  // WatchSession preserves its custom WatchFilter and excludedPaths (used by refreshRoots/tick)
+  var excluded = Buf<String>()
+  excluded.push("/app/app_binary")
+  var session = WatchSession(
+    "/app",
+    Buf<String>(),
+    excluded,
+    Buf<String>(),
+    Buf<String>(),
+    Buf<U128>(),
+    Bytes(),
+    Bytes(),
+    Bytes(),
+    65536u64,
+    debouncer(100u64),
+    custom.ignoredDirectories.share(),
+    custom.watchedExtensions.share(),
+    custom.watchedNames.share(),
+    Buf<String>(),
+    0u64
+  )
+  checkEq(session.watchFilter(), custom)
+  val _ = session.takeWarnings()
+  checkEq(session.watchFilter(), custom)
+  val excludedAfter = session.excludedPathsList()
+  checkEq(excludedAfter.size(), 1u64)
+  checkEq(excludedAfter.at(0u64), "/app/app_binary")
+}
+
+test "watcher excludedPaths skips build output under all-files WatchFilter and restores fast path" {
+  // All-files custom WatchFilter: extensionless binaries would otherwise be watched
+  val allFiles = WatchFilter(b"", b"", b"")
+
+  var excludedBuffer = Buf<String>()
+  excludedBuffer.push("/proj/app")
+  excludedBuffer.push("/proj/out_dir/")
+  var excludedList = stringList()
+  excludedList.add("/proj/app")
+  excludedList.add("/proj/out_dir/")
+
+  // Exact match and directory-prefix matching (without false positives on sibling prefixes)
+  check(isPathExcluded("/proj/app", excludedBuffer))
+  check(isPathExcluded("/proj/app/", excludedBuffer))
+  check(!isPathExcluded("/proj/app2", excludedBuffer))
+  check(isPathExcluded("/proj/out_dir", excludedBuffer))
+  check(isPathExcluded("/proj/out_dir/worker", excludedBuffer))
+  check(isPathExcluded("/proj/out_dir/nested/file", excludedBuffer))
+  check(!isPathExcluded("/proj/out_dir2/worker", excludedBuffer))
+  check(!isPathExcluded("/proj/src/main.clvr", excludedBuffer))
+
+  // parseScanBufferExcluding omits excluded output binary and directory contents from snapshots
+  var initialScan = Bytes()
+  appendScanRecord(initialScan, 100u64, 10u64, "src/main.clvr")
+  appendScanRecord(initialScan, 100u64, 4096u64, "app")
+  appendScanRecord(initialScan, 100u64, 20u64, "app2")
+  appendScanRecord(initialScan, 100u64, 8192u64, "out_dir/worker")
+
+  var snapshot = Map<String, U128>()
+  parseScanBufferExcluding(initialScan, "/proj", allFiles, excludedList, snapshot)
+  checkEq(snapshot.len, 2u64)
+  check(snapshot.contains("/proj/src/main.clvr"))
+  check(snapshot.contains("/proj/app2"))
+  check(!snapshot.contains("/proj/app"))
+  check(!snapshot.contains("/proj/out_dir/worker"))
+
+  // Explicit single-file root matching an excluded path is also skipped
+  var singleFileBuffer = Bytes()
+  appendScanRecord(singleFileBuffer, 200u64, 4096u64, "")
+  parseScanBufferExcluding(singleFileBuffer, "/proj/app", allFiles, excludedList, snapshot)
+  check(!snapshot.contains("/proj/app"))
+
+  // When a build overwrites `/proj/app`, parseRawAndDiff sees changed == false and updates
+  // previousRaw to currentRaw so subsequent steady-state polls restore the zero-alloc fast path.
+  var roots = Buf<String>()
+  roots.push("/proj")
+  var previousRaw = Bytes()
+  previousRaw.pushLe64(initialScan.len)
+  previousRaw.append(initialScan)
+
+  var afterBuildScan = Bytes()
+  appendScanRecord(afterBuildScan, 100u64, 10u64, "src/main.clvr")
+  appendScanRecord(afterBuildScan, 999u64, 9999u64, "app")
+  appendScanRecord(afterBuildScan, 100u64, 20u64, "app2")
+  appendScanRecord(afterBuildScan, 999u64, 12345u64, "out_dir/worker")
+
+  var currentRaw = Bytes()
+  currentRaw.pushLe64(afterBuildScan.len)
+  currentRaw.append(afterBuildScan)
+
+  var warnings = stringList()
+  val buildWriteReport = parseRawAndDiff(
+    roots,
+    allFiles,
+    excludedBuffer,
+    false,
+    snapshot,
+    previousRaw,
+    currentRaw,
+    warnings
+  )
+  check(!buildWriteReport.changed)
+  checkEq(warnings.size(), 0u64)
+  check(!snapshot.contains("/proj/app"))
+  check(!snapshot.contains("/proj/out_dir/worker"))
+  checkEq(previousRaw.share(), currentRaw.share())
+
+  // A real source edit still triggers change detection while keeping excluded files out of snapshot
+  var afterSourceEditScan = Bytes()
+  appendScanRecord(afterSourceEditScan, 200u64, 15u64, "src/main.clvr")
+  appendScanRecord(afterSourceEditScan, 1000u64, 9999u64, "app")
+  appendScanRecord(afterSourceEditScan, 100u64, 20u64, "app2")
+
+  var editRaw = Bytes()
+  editRaw.pushLe64(afterSourceEditScan.len)
+  editRaw.append(afterSourceEditScan)
+
+  val sourceEditReport = parseRawAndDiff(
+    roots,
+    allFiles,
+    excludedBuffer,
+    false,
+    snapshot,
+    previousRaw,
+    editRaw,
+    warnings
+  )
+  check(sourceEditReport.changed)
+  checkEq(sourceEditReport.modified, 1u64)
+  checkEq(sourceEditReport.firstPath.share(), "/proj/src/main.clvr")
+  check(!snapshot.contains("/proj/app"))
+}

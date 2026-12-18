@@ -1,0 +1,876 @@
+package hot_reload
+
+import std.path.{pathFileName, pathJoin, pathNormalize, pathParent}
+public import self.status.*
+
+// Capability-safe Clever FFI wrappers around the host Rust staticlib `native/src/lib.rs` (`libhr_proc.a`).
+//
+// Effectful host OS calls are split into three least-privilege capabilities:
+//   - `HrHostProc`: subprocess lifecycle and child pipe I/O (`hr_proc_*`, `hr_pipe_*`, `hr_poll_stdin_and_stderr`).
+//   - `HrHostFs`: cross-directory filesystem metadata/read/mkdir/realpath/self-exe/tree scan (`hr_fs_*`).
+//   - `HrHostStdio`: unbuffered host stdout/stderr write and stdin poll-read (`hr_host_stdout_write`,
+//     `hr_stderr_write`, `hr_stdin_poll_read`).
+// Worker-only stdio (`HrWorkerStdio`) lives in `self.worker` so Worker binaries do not import this module.
+// Signals (`Net.trapSignals` / `Net.stopped`), signal-aware sleeping (`Net.wait`),
+// timed process waiting, graceful `SIGTERM -> SIGKILL` shutdown, tail buffering, and
+// total-deadline multiplexed pipe I/O are implemented in pure Clever below.
+
+const HR_WAIT_FOREVER: U64 = 18446744073709551615u64
+
+const HR_SPAWN_INHERIT: U64 = 0u64
+const HR_SPAWN_PIPES: U64 = 1u64
+const HR_SPAWN_CAPTURE_OUT: U64 = 2u64
+const HR_SPAWN_NEW_PGROUP: U64 = 4u64
+
+const HR_PIPE_STDOUT: U64 = 1u64
+const HR_PIPE_STDERR: U64 = 2u64
+
+// Bitmask flags returned by `HrHostProc.pollStdinAndStderr` (host bridge surface used by
+// `worker_cli` stdin/stderr multiplexing).
+const HR_POLL_STDIN: U64 = 1u64
+const HR_POLL_STDERR: U64 = 2u64
+
+const HR_SIG_INT: U64 = 2u64
+const HR_SIG_KILL: U64 = 9u64
+const HR_SIG_TERM: U64 = 15u64
+
+const HR_PATH_MISSING: U64 = 0u64
+const HR_PATH_FILE: U64 = 1u64
+const HR_PATH_DIR: U64 = 2u64
+
+// ---- Capability models: `HrHostProc`, `HrHostFs`, `HrHostStdio` (SPEC-v3 §4.4, §4.6)
+
+data HrHostProcModel(val operationCount: U64)
+
+fun HrHostProcModel.step(&mut this, result: U64): U64 {
+  this = HrHostProcModel(this.operationCount +% 1u64)
+  result
+}
+
+fun HrHostProcModel.procSpawn(
+  &mut this,
+  workingDirectory: &Bytes,
+  nulSeparatedArguments: &Bytes,
+  flags: U64
+): U64 =
+  this.step(0u64)
+fun HrHostProcModel.procLastSpawnErrno(&mut this): U64 = this.step(0u64)
+fun HrHostProcModel.procPid(&mut this, handle: U64): U64 = this.step(0u64)
+fun HrHostProcModel.procCloseStdin(&mut this, handle: U64): U64 = this.step(0u64)
+fun HrHostProcModel.procPoll(&mut this, handle: U64): U64 = this.step(1u64)
+fun HrHostProcModel.procStatus(&mut this, handle: U64): U64 = this.step(0u64)
+fun HrHostProcModel.procKill(&mut this, handle: U64, signal: U64): U64 = this.step(0u64)
+fun HrHostProcModel.procFree(&mut this, handle: U64): U64 = this.step(0u64)
+fun HrHostProcModel.pipePollOutErr(&mut this, handle: U64, timeoutMilliseconds: U64): U64 =
+  this.step(0u64)
+fun HrHostProcModel.pollStdinAndStderr(&mut this, handle: U64, timeoutMilliseconds: U64): U64 =
+  this.step(0u64)
+fun HrHostProcModel.pipeRead(
+  &mut this,
+  handle: U64,
+  which: U64,
+  buffer: &mut Bytes,
+  timeoutMilliseconds: U64
+): U64 =
+  this.step(0u64)
+fun HrHostProcModel.pipeWrite(
+  &mut this,
+  handle: U64,
+  source: &Bytes,
+  timeoutMilliseconds: U64
+): U64 =
+  this.step(source.len)
+
+cap class HrHostProc models HrHostProcModel {
+  @symbol("hr_proc_spawn")
+  extern fun procSpawn(
+    &mut this,
+    workingDirectory: &Bytes,
+    nulSeparatedArguments: &Bytes,
+    flags: U64
+  ): U64
+
+  @symbol("hr_proc_last_spawn_errno")
+  extern fun procLastSpawnErrno(&mut this): U64
+
+  @symbol("hr_proc_pid")
+  extern fun procPid(&mut this, handle: U64): U64
+
+  @symbol("hr_proc_close_stdin")
+  extern fun procCloseStdin(&mut this, handle: U64): U64
+
+  @symbol("hr_proc_poll")
+  extern fun procPoll(&mut this, handle: U64): U64
+
+  @symbol("hr_proc_status")
+  extern fun procStatus(&mut this, handle: U64): U64
+
+  @symbol("hr_proc_kill")
+  extern fun procKill(&mut this, handle: U64, signal: U64): U64
+
+  @symbol("hr_proc_free")
+  extern fun procFree(&mut this, handle: U64): U64
+
+  @symbol("hr_pipe_poll_out_err")
+  extern fun pipePollOutErr(&mut this, handle: U64, timeoutMilliseconds: U64): U64
+
+  // Host bridge surface for `worker_cli` stdin/stderr multiplexing.
+  // Lives on `HrHostProc` (rather than `HrHostStdio`) because resolving a non-zero child `handle`
+  // requires process handle ownership for safe `SharedFd` lookup of the child's stderr pipe.
+  @symbol("hr_poll_stdin_and_stderr")
+  extern fun pollStdinAndStderr(&mut this, handle: U64, timeoutMilliseconds: U64): U64
+
+  @symbol("hr_pipe_read")
+  extern fun pipeRead(
+    &mut this,
+    handle: U64,
+    which: U64,
+    buffer: &mut Bytes,
+    timeoutMilliseconds: U64
+  ): U64
+
+  @symbol("hr_pipe_write")
+  extern fun pipeWrite(
+    &mut this,
+    handle: U64,
+    source: &Bytes,
+    timeoutMilliseconds: U64
+  ): U64
+}
+
+data HrHostFsModel(val operationCount: U64)
+
+fun HrHostFsModel.step(&mut this, result: U64): U64 {
+  this = HrHostFsModel(this.operationCount +% 1u64)
+  result
+}
+
+fun HrHostFsModel.fsPathType(&mut this, path: &Bytes): U64 = this.step(HR_PATH_MISSING)
+fun HrHostFsModel.fsReadFile(&mut this, path: &Bytes, output: &mut Bytes): U64 = this.step(HR_ERR)
+fun HrHostFsModel.fsRealpath(&mut this, path: &Bytes, output: &mut Bytes): U64 = this.step(HR_ERR)
+fun HrHostFsModel.fsSelfExe(&mut this, output: &mut Bytes): U64 = this.step(HR_ERR)
+fun HrHostFsModel.fsMkdirP(&mut this, path: &Bytes): U64 = this.step(0u64)
+fun HrHostFsModel.fsScanTree(
+  &mut this,
+  root: &Bytes,
+  ignoredDirectories: &Bytes,
+  watchedExtensions: &Bytes,
+  watchedNames: &Bytes,
+  output: &mut Bytes
+): U64 = this.step(0u64)
+
+cap class HrHostFs models HrHostFsModel {
+  @symbol("hr_fs_path_type")
+  extern fun fsPathType(&mut this, path: &Bytes): U64
+
+  @symbol("hr_fs_read_file")
+  extern fun fsReadFile(&mut this, path: &Bytes, output: &mut Bytes): U64
+
+  @symbol("hr_fs_realpath")
+  extern fun fsRealpath(&mut this, path: &Bytes, output: &mut Bytes): U64
+
+  @symbol("hr_fs_self_exe")
+  extern fun fsSelfExe(&mut this, output: &mut Bytes): U64
+
+  @symbol("hr_fs_mkdir_p")
+  extern fun fsMkdirP(&mut this, path: &Bytes): U64
+
+  @symbol("hr_fs_scan_tree")
+  extern fun fsScanTree(
+    &mut this,
+    root: &Bytes,
+    ignoredDirectories: &Bytes,
+    watchedExtensions: &Bytes,
+    watchedNames: &Bytes,
+    output: &mut Bytes
+  ): U64
+}
+
+data HrHostStdioModel(val operationCount: U64)
+
+fun HrHostStdioModel.step(&mut this, result: U64): U64 {
+  this = HrHostStdioModel(this.operationCount +% 1u64)
+  result
+}
+
+fun HrHostStdioModel.stdoutWrite(&mut this, source: &Bytes): U64 = this.step(source.len)
+fun HrHostStdioModel.stderrWrite(&mut this, source: &Bytes): U64 = this.step(source.len)
+fun HrHostStdioModel.stdinPollRead(
+  &mut this,
+  buffer: &mut Bytes,
+  timeoutMilliseconds: U64
+): U64 = this.step(0u64)
+
+cap class HrHostStdio models HrHostStdioModel {
+  @symbol("hr_host_stdout_write")
+  extern fun stdoutWrite(&mut this, source: &Bytes): U64
+
+  @symbol("hr_stderr_write")
+  extern fun stderrWrite(&mut this, source: &Bytes): U64
+
+  @symbol("hr_stdin_poll_read")
+  extern fun stdinPollRead(
+    &mut this,
+    buffer: &mut Bytes,
+    timeoutMilliseconds: U64
+  ): U64
+}
+
+// ---- Pure-Clever process, timing, tail-buffer, and pipe helpers ---------------------
+
+fun discardU64(value: U64) {}
+
+fun nowMillis(clock: &mut Clock): U64 = clock.now() / 1_000_000u64
+
+// Compute a saturating monotonic deadline in milliseconds without wrapping around
+// or colliding with `HR_WAIT_FOREVER`.
+fun computeDeadlineMs(startMilliseconds: U64, timeoutMilliseconds: U64): U64 {
+  if (timeoutMilliseconds == HR_WAIT_FOREVER) { return HR_WAIT_FOREVER }
+  val maximumFinite = HR_WAIT_FOREVER - 1u64
+  if (startMilliseconds >= maximumFinite) { return maximumFinite }
+  val headroom = maximumFinite - startMilliseconds
+  if (timeoutMilliseconds >= headroom) {
+    maximumFinite
+  } else {
+    startMilliseconds + timeoutMilliseconds
+  }
+}
+
+// Signal-aware sleep reusing caller-provided 16-byte event buffer (zero allocation per tick).
+fun sleepMsWith(network: &mut Net, poller: U64, milliseconds: U64, eventBuffer: &mut Bytes) {
+  if (milliseconds == 0u64) { return }
+  discardU64(network.wait(poller, eventBuffer, milliseconds))
+}
+
+// Signal-aware sleep implemented purely on Clever's standard `Net.wait` capability.
+// Clever's `Net.wait` only wakes immediately on the signal edge (SIGINT/SIGTERM once
+// `network.trapSignals()` is installed) and still honors `milliseconds` on subsequent calls when
+// `network.stopped() != 0u64`.
+fun sleepMs(network: &mut Net, poller: U64, milliseconds: U64) {
+  if (milliseconds == 0u64) { return }
+  var eventBuffer = Bytes.zeros(16u64)
+  discardU64(network.wait(poller, eventBuffer, milliseconds))
+}
+
+// Append `chunk` into `destination`, keeping at most the most recent `maximumLength` bytes (tail window).
+fun appendTail(destination: &mut Buf<U8>, chunk: &Bytes, maximumLength: U64) {
+  if (maximumLength == 0u64 || chunk.len == 0u64) { return }
+  if (chunk.len >= maximumLength) {
+    destination.clear()
+    destination.append(chunk.sub(chunk.len - maximumLength, maximumLength))
+    return
+  }
+  val total = destination.len +% chunk.len
+  if (total <= maximumLength) {
+    destination.append(chunk)
+    return
+  }
+  val dropCount = total - maximumLength
+  val keepCount = destination.len - dropCount
+  var next = Bytes.withCapacity(maximumLength)
+  next.append(destination.sub(dropCount, keepCount))
+  next.append(chunk)
+  destination = next
+}
+
+@derive(Eq, Show)
+data ExitStatus(val signaled: Bool, val code: U32)
+
+fun decodeExitStatus(rawStatus: U64): ExitStatus? {
+  if (rawStatus == HR_ERR) { return null }
+  val signaled = (rawStatus >> 32u64) != 0u64
+  val code = (rawStatus & 0xffffffffu64).truncU32()
+  ExitStatus(signaled, code)
+}
+
+fun formatExitStatus(status: &ExitStatus): String {
+  if (status.signaled) {
+    val signalName =
+      if (status.code == 4u32) {
+        "SIGILL (trap)"
+      } else if (status.code == 5u32) {
+        "SIGTRAP (trap)"
+      } else if (status.code == 6u32) {
+        "SIGABRT"
+      } else if (status.code == 9u32) {
+        "SIGKILL"
+      } else if (status.code == 11u32) {
+        "SIGSEGV"
+      } else if (status.code == 15u32) {
+        "SIGTERM"
+      } else {
+        "signal"
+      }
+    "killed by $signalName (${status.code})"
+  } else {
+    "exit code ${status.code}"
+  }
+}
+
+fun formatSpawnErrno(errorNumber: U64): String =
+  if (errorNumber == 2u64) {
+    "ENOENT (No such file or directory)"
+  } else if (errorNumber == 8u64) {
+    "ENOEXEC (Exec format error)"
+  } else if (errorNumber == 13u64) {
+    "EACCES (Permission denied)"
+  } else if (errorNumber == 20u64) {
+    "ENOTDIR (Not a directory)"
+  } else if (errorNumber == 22u64) {
+    "EINVAL (Invalid argument)"
+  } else if (errorNumber == 24u64) {
+    "EMFILE (Too many open files)"
+  } else {
+    "errno $errorNumber"
+  }
+
+fun formatLastSpawnError(hostProc: &mut HrHostProc, prefix: &String): String {
+  val errorNumber = hostProc.procLastSpawnErrno()
+  if (errorNumber == 0u64) {
+    prefix.share()
+  } else {
+    "$prefix (${formatSpawnErrno(errorNumber)})"
+  }
+}
+
+// Wait for child `handle` to exit up to `timeoutMilliseconds` (or `HR_WAIT_FOREVER`).
+// Pure Clever implementation over non-blocking `hostProc.procPoll`, `Clock`, and `Net.wait`.
+// Note: Clever's `Net.wait` only wakes immediately on the signal edge and still honors the
+// sleep duration on subsequent calls when `net.stopped() != 0u64`, so the `HR_WAIT_FOREVER`
+// branch explicitly checks `net.stopped()` while finite grace waits continue sleeping.
+// Returns: 0 if exited, HR_TIMEOUT if still running after timeout, HR_ERR on error.
+partial fun procWaitTimeout(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  timeoutMilliseconds: U64,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): U64 {
+  val firstPoll = hostProc.procPoll(handle)
+  if (firstPoll == HR_ERR) { return HR_ERR }
+  if (firstPoll == 1u64) { return 0u64 }
+  if (timeoutMilliseconds == 0u64) { return HR_TIMEOUT }
+
+  val startMilliseconds = nowMillis(clock)
+  var eventBuffer = Bytes.zeros(16u64)
+  while (true) {
+    val pollResult = hostProc.procPoll(handle)
+    if (pollResult == HR_ERR) { return HR_ERR }
+    if (pollResult == 1u64) { return 0u64 }
+
+    if (timeoutMilliseconds == HR_WAIT_FOREVER) {
+      if (network.stopped() != 0u64) { return HR_TIMEOUT }
+      sleepMsWith(network, poller, 10u64, eventBuffer)
+    } else {
+      val now = nowMillis(clock)
+      val elapsed = if (now >= startMilliseconds) { now - startMilliseconds } else { 0u64 }
+      if (elapsed >= timeoutMilliseconds) { return HR_TIMEOUT }
+      val remaining = timeoutMilliseconds - elapsed
+      val stepMilliseconds = if (remaining < 10u64) { remaining } else { 10u64 }
+      sleepMsWith(network, poller, stepMilliseconds, eventBuffer)
+    }
+  }
+  HR_ERR
+}
+
+// Graceful stop in pure Clever: close stdin -> SIGTERM -> wait `graceMilliseconds` -> SIGKILL -> wait.
+partial fun procStop(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  graceMilliseconds: U64,
+  clock: &mut Clock,
+  network: &mut Net,
+  poller: U64
+): U64 {
+  val pollStatus = hostProc.procPoll(handle)
+  if (pollStatus == HR_ERR) { return HR_ERR }
+  if (pollStatus == 0u64) {
+    discardU64(hostProc.procCloseStdin(handle))
+    discardU64(hostProc.procKill(handle, HR_SIG_TERM))
+    if (procWaitTimeout(hostProc, handle, graceMilliseconds, clock, network, poller) != 0u64) {
+      discardU64(hostProc.procKill(handle, HR_SIG_KILL))
+      discardU64(procWaitTimeout(hostProc, handle, 5000u64, clock, network, poller))
+    }
+  } else {
+    // Leader already exited: still clean up any surviving process-group members.
+    discardU64(hostProc.procKill(handle, HR_SIG_KILL))
+  }
+  hostProc.procStatus(handle)
+}
+
+// Encode a list of arguments as NUL-separated bytes for `hostProc.procSpawn`.
+fun pushArg(buffer: &mut Buf<U8>, argument: &String) {
+  buffer.append(argument.utf8)
+  buffer.push(0u8)
+}
+
+// Write all bytes of `source` to a child's stdin pipe with a total deadline across chunks.
+// Returns `source.len` on full write, or `HR_TIMEOUT` / `HR_BROKEN` / `HR_ERR`.
+partial fun pipeWriteAll(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  source: &Bytes,
+  timeoutMilliseconds: U64,
+  clock: &mut Clock
+): U64 {
+  if (source.len == 0u64) { return 0u64 }
+  val startMilliseconds = nowMillis(clock)
+  var offset = 0u64
+  while (offset < source.len) {
+    val remainingTimeout =
+      if (timeoutMilliseconds == HR_WAIT_FOREVER) {
+        HR_WAIT_FOREVER
+      } else {
+        val now = nowMillis(clock)
+        val elapsed = if (now >= startMilliseconds) { now - startMilliseconds } else { 0u64 }
+        if (elapsed >= timeoutMilliseconds) { return HR_TIMEOUT }
+        timeoutMilliseconds - elapsed
+      }
+    val bytesWritten = hostProc.pipeWrite(
+      handle,
+      source.sub(offset, source.len - offset),
+      remainingTimeout
+    )
+    if (bytesWritten == HR_INTR) {
+      // Retry within total deadline so SIGINT does not corrupt an in-flight frame write
+    } else if (bytesWritten == HR_TIMEOUT || bytesWritten == HR_BROKEN || bytesWritten == HR_ERR) {
+      return bytesWritten
+    } else if (bytesWritten == 0u64) {
+      return HR_BROKEN
+    } else {
+      offset = offset + bytesWritten
+    }
+  }
+  offset
+}
+
+// Non-blocking drain of stderr chunks; returns `true` if EOF was observed.
+private partial fun pipeDrainStderrTailWithEof(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  handle: U64,
+  standardErrorTail: &mut Buf<U8>,
+  maximumTail: U64,
+  forward: Bool
+): Bool {
+  var scratch = Bytes.zeros(4096u64)
+  var budget = 65536u64
+  while (budget > 0u64) {
+    val requestedBytes = if (budget < scratch.len) { budget } else { scratch.len }
+    val bytesRead = hostProc.pipeRead(
+      handle,
+      HR_PIPE_STDERR,
+      scratch.sub(0u64, requestedBytes),
+      0u64
+    )
+    if (bytesRead == 0u64) { return true }
+    if (bytesRead == HR_TIMEOUT || bytesRead == HR_ERR || bytesRead == HR_INTR) { break }
+    if (forward) {
+      discardU64(hostStdio.stderrWrite(scratch.sub(0u64, bytesRead)))
+    }
+    appendTail(standardErrorTail, scratch.sub(0u64, bytesRead), maximumTail)
+    budget = budget - bytesRead
+  }
+  false
+}
+
+// Non-blocking drain of stderr chunks: forwards live bytes to host stderr (when enabled)
+// and retains the last `maximumTail` bytes in `standardErrorTail`.
+partial fun pipeDrainStderrTail(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  handle: U64,
+  standardErrorTail: &mut Buf<U8>,
+  maximumTail: U64,
+  forward: Bool
+) {
+  val _ = pipeDrainStderrTailWithEof(
+    hostProc,
+    hostStdio,
+    handle,
+    standardErrorTail,
+    maximumTail,
+    forward
+  )
+}
+
+// Drain pipe into tail window until EOF or timeout.
+partial fun pipeDrainTailUntilEof(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  handle: U64,
+  which: U64,
+  timeoutMilliseconds: U64,
+  destination: &mut Buf<U8>,
+  maximumTail: U64,
+  forwardStandardError: Bool
+) {
+  var scratch = Bytes.zeros(4096u64)
+  var budget = 262_144u64
+  while (budget > 0u64) {
+    val requestedBytes = if (budget < scratch.len) { budget } else { scratch.len }
+    val bytesRead = hostProc.pipeRead(
+      handle,
+      which,
+      scratch.sub(0u64, requestedBytes),
+      timeoutMilliseconds
+    )
+    if (bytesRead == 0u64 || bytesRead == HR_TIMEOUT || bytesRead == HR_ERR) { break }
+    if (bytesRead != HR_INTR) {
+      if (forwardStandardError && which == HR_PIPE_STDERR) {
+        discardU64(hostStdio.stderrWrite(scratch.sub(0u64, bytesRead)))
+      }
+      appendTail(destination, scratch.sub(0u64, bytesRead), maximumTail)
+      budget = budget - bytesRead
+    }
+  }
+}
+
+// Read exactly `requiredBytes` bytes from child stdout while concurrently draining/forwarding stderr,
+// enforcing a total deadline (`deadlineMilliseconds` in monotonic ms from `nowMillis(clock)`).
+// Returns:
+//   `requiredBytes` -> exact bytes read
+//   `0`             -> clean EOF before any bytes were read (when requiredBytes > 0)
+//   `HR_TIMEOUT`    -> total deadline exceeded
+//   `HR_BROKEN`     -> unexpected EOF mid-frame
+//   `HR_ERR`        -> I/O error
+partial fun pipeReadExactWithStderr(
+  hostProc: &mut HrHostProc,
+  hostStdio: &mut HrHostStdio,
+  handle: U64,
+  requiredBytes: U64,
+  deadlineMilliseconds: U64,
+  clock: &mut Clock,
+  destination: &mut Buf<U8>,
+  standardErrorTail: &mut Buf<U8>,
+  maximumTail: U64,
+  forwardStandardError: Bool
+): U64 {
+  if (requiredBytes == 0u64) { return 0u64 }
+  var bytesRead = 0u64
+  var standardErrorClosed = false
+  var scratch = Bytes.zeros(if (requiredBytes < 4096u64) { requiredBytes } else { 4096u64 })
+  while (bytesRead < requiredBytes) {
+    // Always drain any pending stderr first so a chatty Worker never blocks on the 64 KiB pipe
+    if (!standardErrorClosed) {
+      standardErrorClosed = pipeDrainStderrTailWithEof(
+        hostProc,
+        hostStdio,
+        handle,
+        standardErrorTail,
+        maximumTail,
+        forwardStandardError
+      )
+    }
+
+    val remaining = requiredBytes - bytesRead
+    val requestedBytes = if (remaining < scratch.len) { remaining } else { scratch.len }
+    val nonBlockingRead = hostProc.pipeRead(
+      handle,
+      HR_PIPE_STDOUT,
+      scratch.sub(0u64, requestedBytes),
+      0u64
+    )
+    if (nonBlockingRead == 0u64) {
+      if (bytesRead == 0u64) { return 0u64 }
+      return HR_BROKEN
+    }
+    if (nonBlockingRead == HR_ERR) { return HR_ERR }
+    if (nonBlockingRead != HR_TIMEOUT && nonBlockingRead != HR_INTR) {
+      destination.append(scratch.sub(0u64, nonBlockingRead))
+      bytesRead = bytesRead + nonBlockingRead
+    } else {
+      val now = nowMillis(clock)
+      if (deadlineMilliseconds != HR_WAIT_FOREVER && now >= deadlineMilliseconds) {
+        return HR_TIMEOUT
+      }
+      val waitMilliseconds =
+        if (deadlineMilliseconds == HR_WAIT_FOREVER) {
+          100u64
+        } else {
+          val remainingMilliseconds = deadlineMilliseconds - now
+          if (remainingMilliseconds < 100u64) { remainingMilliseconds } else { 100u64 }
+        }
+      if (standardErrorClosed) {
+        // Stderr already reached EOF; wait on stdout directly instead of re-polling stderr.
+        val blockingRead = hostProc.pipeRead(
+          handle,
+          HR_PIPE_STDOUT,
+          scratch.sub(0u64, requestedBytes),
+          waitMilliseconds
+        )
+        if (blockingRead == 0u64) {
+          if (bytesRead == 0u64) { return 0u64 }
+          return HR_BROKEN
+        }
+        if (blockingRead == HR_ERR) { return HR_ERR }
+        if (blockingRead != HR_TIMEOUT && blockingRead != HR_INTR) {
+          destination.append(scratch.sub(0u64, blockingRead))
+          bytesRead = bytesRead + blockingRead
+        }
+      } else {
+        val mask = hostProc.pipePollOutErr(handle, waitMilliseconds)
+        if (mask == HR_ERR) { return HR_ERR }
+        if (mask != HR_INTR && (mask & 2u64) != 0u64) {
+          standardErrorClosed = pipeDrainStderrTailWithEof(
+            hostProc,
+            hostStdio,
+            handle,
+            standardErrorTail,
+            maximumTail,
+            forwardStandardError
+          )
+        }
+      }
+    }
+  }
+  bytesRead
+}
+
+// Non-blocking drain of all currently available bytes into a capped capture buffer, reusing `scratch`.
+partial fun pipeDrainCappedWith(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  which: U64,
+  scratch: &mut Bytes,
+  destination: &mut Buf<U8>,
+  maximumTotal: U64
+) {
+  var iteration = 0u64
+  while (iteration < 64u64) {
+    iteration = iteration + 1u64
+    val bytesRead = hostProc.pipeRead(handle, which, scratch, 0u64)
+    if (
+      bytesRead == 0u64 ||
+        bytesRead == HR_TIMEOUT ||
+        bytesRead == HR_ERR ||
+        bytesRead == HR_INTR
+    ) {
+      break
+    }
+    if (destination.len < maximumTotal) {
+      val room = maximumTotal - destination.len
+      val take = if (bytesRead < room) { bytesRead } else { room }
+      destination.append(scratch.sub(0u64, take))
+    }
+  }
+}
+
+// Non-blocking drain of all currently available bytes into a capped capture buffer (total cap).
+partial fun pipeDrainCapped(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  which: U64,
+  destination: &mut Buf<U8>,
+  maximumTotal: U64
+) {
+  var scratch = Bytes.zeros(4096u64)
+  pipeDrainCappedWith(hostProc, handle, which, scratch, destination, maximumTotal)
+}
+
+// Drain remaining bytes until EOF into a capped capture buffer, reusing `scratch`.
+partial fun pipeDrainCappedUntilEofWith(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  which: U64,
+  timeoutMilliseconds: U64,
+  scratch: &mut Bytes,
+  destination: &mut Buf<U8>,
+  maximumTotal: U64
+) {
+  var iteration = 0u64
+  while (iteration < 128u64) {
+    iteration = iteration + 1u64
+    val bytesRead = hostProc.pipeRead(handle, which, scratch, timeoutMilliseconds)
+    if (bytesRead == 0u64 || bytesRead == HR_TIMEOUT || bytesRead == HR_ERR) { break }
+    if (bytesRead != HR_INTR && destination.len < maximumTotal) {
+      val room = maximumTotal - destination.len
+      val take = if (bytesRead < room) { bytesRead } else { room }
+      destination.append(scratch.sub(0u64, take))
+    }
+  }
+}
+
+// Drain remaining bytes until EOF into a capped capture buffer (total cap).
+partial fun pipeDrainCappedUntilEof(
+  hostProc: &mut HrHostProc,
+  handle: U64,
+  which: U64,
+  timeoutMilliseconds: U64,
+  destination: &mut Buf<U8>,
+  maximumTotal: U64
+) {
+  var scratch = Bytes.zeros(4096u64)
+  pipeDrainCappedUntilEofWith(
+    hostProc,
+    handle,
+    which,
+    timeoutMilliseconds,
+    scratch,
+    destination,
+    maximumTotal
+  )
+}
+
+// Read an OS file dynamically growing buffer if needed (up to 4 MiB).
+partial fun osReadFile(hostFs: &mut HrHostFs, path: &String): Bytes? {
+  var capacity = 16384u64
+  while (capacity <= 4194304u64) {
+    var buffer = Bytes.zeros(capacity)
+    val bytesRead = hostFs.fsReadFile(path.utf8, buffer)
+    if (bytesRead == HR_ERR) { return null }
+    if (bytesRead == HR_TRUNC) {
+      capacity = capacity * 2u64
+    } else {
+      buffer.truncate(bytesRead)
+      return buffer
+    }
+  }
+  null
+}
+
+// Resolve canonical OS path via `realpath`.
+fun osRealpath(hostFs: &mut HrHostFs, path: &String): String? {
+  var buffer = Bytes.zeros(4096u64)
+  val bytesWritten = hostFs.fsRealpath(path.utf8, buffer)
+  if (bytesWritten == HR_ERR || bytesWritten == HR_TRUNC) { return null }
+  buffer.truncate(bytesWritten)
+  String.fromUtf8(buffer)
+}
+
+internal fun stripTrailingSlashes(path: &String): String {
+  val pathBytes = path.utf8
+  var end = pathBytes.len
+  while (end > 1u64 && pathBytes[end - 1u64] == 47u8) decreases (end) {
+    end = end - 1u64
+  }
+  path.slice(0u64, end) ?: path.share()
+}
+
+// Canonicalize an already-normalized absolute path by resolving the deepest existing ancestor
+// via `osRealpath` and re-attaching any non-existent trailing components.
+fun canonicalizePathWithExistingAncestor(
+  hostFs: &mut HrHostFs,
+  absoluteNormalized: &String
+): String {
+  val direct = osRealpath(hostFs, absoluteNormalized)
+  if (direct != null) { return stripTrailingSlashes(pathNormalize(direct)) }
+  var current = stripTrailingSlashes(absoluteNormalized)
+  var missingComponents = Buf<String>()
+  for (depth in 0u64 until 64u64) {
+    val base = pathFileName(current) ?: break
+    val parent = pathParent(current) ?: break
+    if (base.len == 0u64 || parent.len == 0u64 || parent == current) { break }
+    missingComponents.push(base)
+    current = stripTrailingSlashes(parent)
+    val resolvedAncestor = osRealpath(hostFs, current)
+    if (resolvedAncestor != null) {
+      var rebuilt = stripTrailingSlashes(resolvedAncestor)
+      var index = missingComponents.len
+      while (index > 0u64) decreases (index) {
+        index = index - 1u64
+        rebuilt = pathJoin(rebuilt, missingComponents[index])
+      }
+      return stripTrailingSlashes(pathNormalize(rebuilt))
+    }
+  }
+  stripTrailingSlashes(absoluteNormalized)
+}
+
+// Resolve the canonical path to the currently running host executable.
+// Part of the host bridge surface used by worker staticlib auto-discovery relative to the host binary.
+fun osSelfExe(hostFs: &mut HrHostFs): String? {
+  var buffer = Bytes.zeros(4096u64)
+  val bytesWritten = hostFs.fsSelfExe(buffer)
+  if (bytesWritten == HR_ERR || bytesWritten == HR_TRUNC) { return null }
+  buffer.truncate(bytesWritten)
+  String.fromUtf8(buffer)
+}
+
+// Scan directory tree into a caller-owned reusable `buffer` (zero allocation on steady-state polls).
+// `ignoredDirectories`, `watchedExtensions`, and `watchedNames` are NUL-separated filter lists supplied by the caller.
+// Returns the byte count written into `buffer[0..n]`, or `HR_ERR` on error / >16 MiB overflow.
+partial fun osScanTreeInto(
+  hostFs: &mut HrHostFs,
+  root: &String,
+  ignoredDirectories: &Bytes,
+  watchedExtensions: &Bytes,
+  watchedNames: &Bytes,
+  buffer: &mut Buf<U8>,
+  capacityHint: &mut U64
+): U64 {
+  var capacity = if (capacityHint < 65536u64) { 65536u64 } else { capacityHint }
+  while (capacity <= 16777216u64) {
+    if (buffer.len < capacity) {
+      buffer = Bytes.zeros(capacity)
+    }
+    val bytesWritten = hostFs.fsScanTree(
+      root.utf8,
+      ignoredDirectories,
+      watchedExtensions,
+      watchedNames,
+      buffer.sub(0u64, capacity)
+    )
+    if (bytesWritten == HR_ERR) { return HR_ERR }
+    if (bytesWritten == HR_TRUNC) {
+      capacity = capacity * 2u64
+    } else {
+      capacityHint = capacity
+      return bytesWritten
+    }
+  }
+  HR_ERR
+}
+
+// Scan directory tree into packed relative-path mtime records, reusing `capacityHint` across polls
+// to avoid repeated O(log N) restarts on large repositories.
+partial fun osScanTreeCached(
+  hostFs: &mut HrHostFs,
+  root: &String,
+  ignoredDirectories: &Bytes,
+  watchedExtensions: &Bytes,
+  watchedNames: &Bytes,
+  capacityHint: &mut U64
+): Bytes? {
+  var buffer = Bytes()
+  val bytesWritten = osScanTreeInto(
+    hostFs,
+    root,
+    ignoredDirectories,
+    watchedExtensions,
+    watchedNames,
+    buffer,
+    capacityHint
+  )
+  if (bytesWritten == HR_ERR) { return null }
+  buffer.truncate(bytesWritten)
+  buffer
+}
+
+// ---- Unit tests (pure Clever tail buffer) -------------------------------------------
+
+test "proc appendTail retains latest bytes when exceeding cap" {
+  var buffer = Bytes()
+  appendTail(buffer, b"hello ", 10u64)
+  appendTail(buffer, b"world!", 10u64)
+  checkEq(buffer, b"llo world!")
+
+  appendTail(buffer, b"0123456789ABCDEF", 6u64)
+  checkEq(buffer, b"ABCDEF")
+}
+
+test "proc computeDeadlineMs handles normal, saturating, and forever timeouts" {
+  checkEq(computeDeadlineMs(1000u64, 250u64), 1250u64)
+  checkEq(computeDeadlineMs(1000u64, 0u64), 1000u64)
+
+  val maximumFinite = HR_WAIT_FOREVER - 1u64
+  checkEq(computeDeadlineMs(1000u64, HR_WAIT_FOREVER - 500u64), maximumFinite)
+  checkEq(computeDeadlineMs(maximumFinite, 1u64), maximumFinite)
+  checkEq(computeDeadlineMs(HR_WAIT_FOREVER, 10u64), maximumFinite)
+  checkEq(computeDeadlineMs(1000u64, maximumFinite - 1000u64), maximumFinite)
+
+  checkEq(computeDeadlineMs(0u64, HR_WAIT_FOREVER), HR_WAIT_FOREVER)
+  checkEq(computeDeadlineMs(1000u64, HR_WAIT_FOREVER), HR_WAIT_FOREVER)
+  checkEq(computeDeadlineMs(HR_WAIT_FOREVER, HR_WAIT_FOREVER), HR_WAIT_FOREVER)
+}

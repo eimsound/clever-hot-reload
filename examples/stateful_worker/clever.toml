@@ -1,0 +1,9 @@
+[package]
+name = "stateful_worker"
+
+[deps]
+hot_reload = { path = "../.." }
+
+[[bin]]
+name = "stateful_worker"
+entry = "src/main.clvr"

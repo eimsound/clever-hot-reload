@@ -1,0 +1,6 @@
+[package]
+name = "hello_cli"
+
+[[bin]]
+name = "hello_cli"
+entry = "src/main.clvr"
