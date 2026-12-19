@@ -4,6 +4,10 @@ target/
 native/target/
 native/Cargo.lock
 .hot-reload/
+/site/
+docs/.venv/
+docs/.cache/
+docs/site/
 *.o
 *.a
 *.proofs.json

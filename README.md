@@ -2,6 +2,8 @@
 
 A general-purpose hot reloader and stateful Worker host for [CleverLang](https://github.com/cleverlang), written in Clever with a minimal zero-crate, `#![no_std]` Rust POSIX bridge (`native/src/`, zero C source files).
 
+**Documentation:** [Online docs](https://eimsound.github.io/clever-hot-reload/) ([English](docs/index.md) | [简体中文](docs/zh/index.md)). Build the bilingual site locally with `bash scripts/build-docs.sh` (requires `uv`).
+
 - **Capability-safe Clever core + minimal `#![no_std]` Rust OS bridge** — no C files anywhere in the repository; the release Rust bridges (`hr_proc` for hosts, `hr_worker` for Workers) are `#![no_std]` with zero external crates and ThinLTO (`lto = "thin"`, `panic = "abort"`, zero `libstd`/`gimli`/`libgcc_s.so.1` bloat), exposed in Clever through least-privilege capabilities (`cap class HrHostProc`, `cap class HrHostFs`, `cap class HrHostStdio` for hosts and `cap class HrWorkerStdio` with only `stdioRead`/`stdioWrite` for Workers, built with `--caps=host`), never disguised as `pure extern`. Signal handling (`Net.trapSignals`/`Net.stopped`), signal-aware sleep (`Net.wait`), timed wait, graceful `SIGTERM` → `SIGKILL` stop, tail buffering, framing, manifest parsing, source-filter rules, debouncing, and reload scheduling all live in Clever.
 - **Framework-agnostic** — zero dependency on any specific application or UI toolkit; works with any Clever CLI, server, daemon, or external host.
 - **Three execution modes**:
