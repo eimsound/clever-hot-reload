@@ -6,7 +6,7 @@
 
 构建并运行 `clever-hot-reload` 需要安装以下工具链：
 
-1. **CleverLang `0.3.0`。** 在 Linux `x86_64` 或 `arm64` 上，可直接运行脚本安装 `clever-toolchain` 锁定的版本：
+1. **CleverLang `0.4.2`。** 在 Linux `x86_64` 或 `arm64` 上，可直接运行脚本安装 `clever-toolchain` 锁定的版本：
 
     ```bash
     bin_dir=$(scripts/install-clever.sh)
@@ -14,7 +14,7 @@
     clever --version
     ```
 
-    `scripts/install-clever.sh` 会将 `clever-0.3.0-linux-x86_64.tar.gz` 或 `clever-0.3.0-linux-arm64.tar.gz` 下载到 `${XDG_CACHE_HOME:-$HOME/.cache}/clever-hot-reload/clever`（也可通过第一个参数指定目标目录），并校验文件字节数与 SHA-256。
+    `scripts/install-clever.sh` 会将 `clever-0.4.2-linux-x86_64.tar.gz` 或 `clever-0.4.2-linux-arm64.tar.gz` 下载到 `${XDG_CACHE_HOME:-$HOME/.cache}/clever-hot-reload/clever`（也可通过第一个参数指定目标目录），并校验文件字节数与 SHA-256。
 
 2. **Rust `>= 1.95.0`。** `native/Cargo.toml`（`hr_proc`）与 `native/worker/Cargo.toml`（`hr_worker`）均要求 `rust-version = "1.95.0"` 和 `edition = "2024"`。CI 环境使用 Rust `1.99.1`。
 3. **系统 C 编译器（`cc`）。** `clever c --exe` 通过 `cc` 编译并链接生成的 C 单元。

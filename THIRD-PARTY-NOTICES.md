@@ -99,7 +99,7 @@ for the matching toolchain version.
 
 Native builds (`clever c ... --exe`) compile CleverLang's standard library and runtime into the
 executable (`clever-hot-reload` and any compiled Worker binary). CleverLang is licensed under
-`Apache-2.0 WITH LLVM-exception`. Its `NOTICE` (CleverLang 0.3.0) states that, under the LLVM
+`Apache-2.0 WITH LLVM-exception`. Its `NOTICE` (CleverLang 0.4.2) states that, under the LLVM
 Exceptions, the parts of the standard library or runtime that the compiler embeds in a compiled
 program may be redistributed in that program without carrying CleverLang's license or notice, and
 that third-party material keeps its own license. It lists one such item that a compiled program

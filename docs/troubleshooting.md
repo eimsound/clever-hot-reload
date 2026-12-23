@@ -59,7 +59,7 @@ HOT_RELOAD_VERIFY_JOBS=2 scripts/verify.sh prereqs fmt check clippy native
 
 | Step | What it checks |
 | --- | --- |
-| `prereqs` | Verifies `clever` (matching `clever-toolchain` `0.3.0`), `cargo`, `rustc`, `clippy`, `cc`, `python3`, and GNU `timeout` |
+| `prereqs` | Verifies `clever` (matching `clever-toolchain` `0.4.2`), `cargo`, `rustc`, `clippy`, `cc`, `python3`, and GNU `timeout` |
 | `fmt` | Runs `clever fmt --check` on every tracked `.clvr` file |
 | `check` | Runs `clever check` on every `.clvr` file under `src/` and `examples/` |
 | `clippy` | Runs `cargo clippy --workspace --all-targets --manifest-path native/Cargo.toml -- -D warnings` |

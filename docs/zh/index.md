@@ -49,7 +49,7 @@ flowchart LR
 
 | 依赖项 | 版本或说明 | 来源 |
 | --- | --- | --- |
-| CleverLang（构建与运行） | `0.3.0` | `clever-toolchain` |
+| CleverLang（构建与运行） | `0.4.2` | `clever-toolchain` |
 | Rust `cargo` 与 `rustc`（构建） | `>= 1.95.0`（CI 使用 `1.99.1`） | `native/Cargo.toml`、`.github/workflows/ci.yml` |
 | C 编译器 `cc`（构建） | 供 `clever c --exe` 编译链接的系统 C 工具链 | `scripts/verify.sh` |
 | `scripts/verify.sh prereqs` 必需工具 | 除上述构建工具外，还要求 `cargo clippy`、`python3` 与 GNU `timeout` | `scripts/verify.sh` |

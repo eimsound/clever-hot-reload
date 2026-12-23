@@ -21,11 +21,11 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
 # version-platform  sha256  size_in_bytes
-# Source: https://github.com/cleverlang/cleverlang/releases/tag/v0.3.0 (asset digests and the
-# matching clever-0.3.0-<platform>.tar.gz.sha256 sidecars).
+# Source: https://github.com/cleverlang/cleverlang/releases/tag/v0.4.2 (asset digests and the
+# matching clever-0.4.2-<platform>.tar.gz.sha256 sidecars).
 CHECKSUMS=(
-  "0.3.0-linux-x86_64 6d893d63ff084882714215c791c977895a7525a8bdf8a16814d6be67a6e72fdf 49199556"
-  "0.3.0-linux-arm64 7c08d6361016fb3aacb4b63df365b3cc4985f299a29d5879ec6d82bd35332649 48917392"
+  "0.4.2-linux-x86_64 82b28b7fae7463f1cb8c0c39a6be0add281a404849df7d1221b2d78c9f387ec8 20933063"
+  "0.4.2-linux-arm64 c2a9332b87719a7c0f15ac38d64df156f70866bfdcf2de55c92e778b2fd09b83 20599797"
 )
 RELEASE_URL=https://github.com/cleverlang/cleverlang/releases/download
 

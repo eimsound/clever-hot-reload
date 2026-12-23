@@ -6,7 +6,7 @@ This guide builds `clever-hot-reload` from source and runs the two examples in `
 
 Install these tools to build and run `clever-hot-reload`:
 
-1. **CleverLang `0.3.0`.** On Linux `x86_64` or `arm64`, install the checksum-verified archive pinned by `clever-toolchain`:
+1. **CleverLang `0.4.2`.** On Linux `x86_64` or `arm64`, install the checksum-verified archive pinned by `clever-toolchain`:
 
     ```bash
     bin_dir=$(scripts/install-clever.sh)
@@ -14,7 +14,7 @@ Install these tools to build and run `clever-hot-reload`:
     clever --version
     ```
 
-    `scripts/install-clever.sh` downloads `clever-0.3.0-linux-x86_64.tar.gz` or `clever-0.3.0-linux-arm64.tar.gz` into `${XDG_CACHE_HOME:-$HOME/.cache}/clever-hot-reload/clever` (or a custom directory passed as the first argument) and verifies its byte size and SHA-256 checksum.
+    `scripts/install-clever.sh` downloads `clever-0.4.2-linux-x86_64.tar.gz` or `clever-0.4.2-linux-arm64.tar.gz` into `${XDG_CACHE_HOME:-$HOME/.cache}/clever-hot-reload/clever` (or a custom directory passed as the first argument) and verifies its byte size and SHA-256 checksum.
 
 2. **Rust `>= 1.95.0`.** Both `native/Cargo.toml` (`hr_proc`) and `native/worker/Cargo.toml` (`hr_worker`) set `rust-version = "1.95.0"` and `edition = "2024"`. CI uses Rust `1.99.1`.
 3. **A system C compiler (`cc`).** `clever c --exe` invokes `cc` to compile and link generated C units.

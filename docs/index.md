@@ -49,7 +49,7 @@ flowchart LR
 
 | Requirement | Version or detail | Source of truth |
 | --- | --- | --- |
-| CleverLang (build and runtime) | `0.3.0` | `clever-toolchain` |
+| CleverLang (build and runtime) | `0.4.2` | `clever-toolchain` |
 | Rust `cargo` and `rustc` (build) | `>= 1.95.0` (CI runs `1.99.1`) | `native/Cargo.toml`, `.github/workflows/ci.yml` |
 | C compiler `cc` (build) | System C toolchain for `clever c --exe` | `scripts/verify.sh` |
 | Required for `scripts/verify.sh prereqs` | `cargo clippy`, `python3`, and GNU `timeout`, alongside the build tools above | `scripts/verify.sh` |
