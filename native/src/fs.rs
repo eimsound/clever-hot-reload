@@ -4,42 +4,43 @@ use core::ffi::{c_char, c_void};
 use core::ptr;
 use core::slice;
 
-use crate::buf::{ByteBuf, DevInoSet};
+use crate::buf::{ByteBuf, DevInoSet, InsertOutcome};
 use crate::os::{bytes_in, bytes_out, close_if_valid, with_cstr};
-use crate::stdio::{EINTR, HR_ERR, last_errno, read};
-use crate::sys::{
-    EEXIST, HR_TRUNC, O_CLOEXEC, O_RDONLY, PATH_MAX, StatBuf, closedir, free, lstat, mkdir, open,
-    opendir, readdir, realpath, stat, strlen,
-};
+use crate::stdio::{EINTR, last_errno, read};
 #[cfg(target_os = "macos")]
 use crate::sys::_NSGetExecutablePath;
 #[cfg(target_os = "linux")]
 use crate::sys::readlink;
+use crate::sys::{
+    EEXIST, HR_ERR, HR_PATH_DIR, HR_PATH_FILE, HR_PATH_MISSING, HR_TRUNC, O_CLOEXEC, O_RDONLY,
+    PATH_MAX, StatBuf, closedir, free, lstat, mkdir, open, opendir, readdir, realpath, stat,
+    strlen,
+};
 
 /// # Safety
 /// `path_pointer` must be null or valid for reads of `path_length` bytes for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hr_fs_path_type(path_pointer: *const u8, path_length: u64) -> u64 {
     let Some(path_bytes) = (unsafe { bytes_in(path_pointer, path_length) }) else {
-        return 0;
+        return HR_PATH_MISSING;
     };
     if path_bytes.is_empty() {
-        return 0;
+        return HR_PATH_MISSING;
     }
     with_cstr(path_bytes, |c_path| {
         let mut file_metadata = StatBuf::zeroed();
         if unsafe { stat(c_path, &mut file_metadata) } != 0 {
-            return 0;
+            return HR_PATH_MISSING;
         }
         if file_metadata.is_reg() {
-            1
+            HR_PATH_FILE
         } else if file_metadata.is_dir() {
-            2
+            HR_PATH_DIR
         } else {
             3
         }
     })
-    .unwrap_or(0)
+    .unwrap_or(HR_PATH_MISSING)
 }
 
 /// # Safety
@@ -407,6 +408,7 @@ struct ScanCtx<'a> {
     output: &'a mut [u8],
     position: usize,
     truncated: bool,
+    failed: bool,
     visited: DevInoSet,
     rules: ScanRules<'a>,
 }
@@ -417,13 +419,14 @@ impl<'a> ScanCtx<'a> {
             output,
             position: 0,
             truncated: false,
+            failed: false,
             visited: DevInoSet::new(),
             rules,
         }
     }
 
     fn emit_rel_entry(&mut self, relative_path: &[u8], file_metadata: &StatBuf) {
-        if self.truncated {
+        if self.truncated || self.failed {
             return;
         }
         if relative_path.len() > u32::MAX as usize {
@@ -449,10 +452,11 @@ fn walk_rel(
     relative_offset: usize,
     depth: usize,
 ) {
-    if context.truncated || depth > 64 {
+    if context.truncated || context.failed || depth > 64 {
         return;
     }
     let Some(directory_c_string) = path_buffer.as_cstr() else {
+        context.failed = true;
         return;
     };
     let directory_handle = unsafe { opendir(directory_c_string) };
@@ -464,7 +468,7 @@ fn walk_rel(
     let needs_slash = base_length > 0 && path_buffer.as_slice()[base_length - 1] != b'/';
 
     loop {
-        if context.truncated {
+        if context.truncated || context.failed {
             break;
         }
         let entry = unsafe { readdir(directory_handle) };
@@ -480,12 +484,15 @@ fn walk_rel(
 
         path_buffer.truncate(base_length);
         if needs_slash && !path_buffer.push(b'/') {
+            context.failed = true;
             break;
         }
         if !path_buffer.push_bytes(name) {
+            context.failed = true;
             break;
         }
         let Some(full_c_string) = path_buffer.as_cstr() else {
+            context.failed = true;
             break;
         };
 
@@ -499,12 +506,20 @@ fn walk_rel(
 
         if file_metadata.is_dir() {
             // Only prune subdirectories BELOW root (never root's own ancestors!).
-            if !context.rules.should_prune_subdir(name)
-                && context
+            if !context.rules.should_prune_subdir(name) {
+                match context
                     .visited
                     .insert(file_metadata.dev(), file_metadata.ino())
-            {
-                walk_rel(context, path_buffer, relative_offset, depth + 1);
+                {
+                    InsertOutcome::Inserted => {
+                        walk_rel(context, path_buffer, relative_offset, depth + 1);
+                    }
+                    InsertOutcome::AlreadyPresent => {}
+                    InsertOutcome::OutOfMemory => {
+                        context.failed = true;
+                        break;
+                    }
+                }
             }
         } else if file_metadata.is_reg() && context.rules.should_watch_filename(name) {
             let full_path = path_buffer.as_slice();
@@ -578,11 +593,9 @@ pub unsafe extern "C" fn hr_fs_scan_tree(
     };
 
     let mut file_metadata = StatBuf::zeroed();
-    let Some(metadata_succeeded) =
-        with_cstr(root_bytes, |c_root| unsafe {
-            stat(c_root, &mut file_metadata) == 0
-        })
-    else {
+    let Some(metadata_succeeded) = with_cstr(root_bytes, |c_root| unsafe {
+        stat(c_root, &mut file_metadata) == 0
+    }) else {
         return HR_ERR;
     };
     if !metadata_succeeded {
@@ -600,14 +613,20 @@ pub unsafe extern "C" fn hr_fs_scan_tree(
             return HR_ERR;
         }
         let relative_offset = path_buffer.length;
-        context
+        if context
             .visited
-            .insert(file_metadata.dev(), file_metadata.ino());
+            .insert(file_metadata.dev(), file_metadata.ino())
+            == InsertOutcome::OutOfMemory
+        {
+            return HR_ERR;
+        }
         walk_rel(&mut context, &mut path_buffer, relative_offset, 0);
     } else {
         return HR_ERR;
     }
-    if context.truncated {
+    if context.failed {
+        HR_ERR
+    } else if context.truncated {
         HR_TRUNC
     } else {
         context.position as u64
@@ -723,7 +742,8 @@ mod tests {
         );
 
         // Malformed filter containing `/` is rejected
-        let (malformed_result, _) = scan_with_rules(&root, b"bad/dir\0", DEFAULT_WATCH_EXTS, b"", 4096);
+        let (malformed_result, _) =
+            scan_with_rules(&root, b"bad/dir\0", DEFAULT_WATCH_EXTS, b"", 4096);
         assert_eq!(malformed_result, HR_ERR);
 
         let _ = fs::remove_dir_all(&base);

@@ -9,7 +9,11 @@ use crate::sys::{SIGKILL_OS, kill};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hr_proc_pid(handle: u64) -> u64 {
-    with_procs(|table| lookup_slot(table, handle).map(|slot| slot.pid as u64).unwrap_or(0))
+    with_procs(|table| {
+        lookup_slot(table, handle)
+            .map(|slot| slot.pid as u64)
+            .unwrap_or(0)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -123,7 +127,7 @@ mod tests {
     use crate::pipe::hr_pipe_read;
     use crate::proc::hr_proc_spawn;
     use crate::sys::{
-        HR_INTR, HR_SPAWN_CAPTURE_OUT, HR_SPAWN_NEW_PGROUP, HR_TIMEOUT, SIGTERM_OS,
+        HR_INTR, HR_PIPE_STDOUT, HR_SPAWN_CAPTURE_OUT, HR_SPAWN_NEW_PGROUP, HR_TIMEOUT, SIGTERM_OS,
     };
     use core::ptr;
     use std::time::{Duration, Instant};
@@ -217,8 +221,15 @@ mod tests {
         let mut output = Vec::new();
         let mut buffer = [0u8; 64];
         loop {
-            let bytes_read =
-                unsafe { hr_pipe_read(handle, 1, buffer.as_mut_ptr(), buffer.len() as u64, 2000) };
+            let bytes_read = unsafe {
+                hr_pipe_read(
+                    handle,
+                    HR_PIPE_STDOUT,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u64,
+                    2000,
+                )
+            };
             assert!(
                 bytes_read != HR_ERR && bytes_read != HR_TIMEOUT && bytes_read != HR_INTR,
                 "unexpected read status: {bytes_read}"

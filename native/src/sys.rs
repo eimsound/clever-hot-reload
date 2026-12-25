@@ -1,7 +1,14 @@
 //! Status/error sentinels, libc constants and layouts, and the raw POSIX bindings.
 
+#[cfg(target_os = "linux")]
+use core::ffi::c_ulong;
 use core::ffi::{c_char, c_int, c_void};
 
+// Status sentinels mirrored by `src/status/status.clvr` and bridge flags mirrored by
+// `src/proc/proc.clvr`; `crate::parity` tests read those Clever sources and assert equality.
+// `HR_ERR` / `HR_BROKEN` are defined in `stdio.rs` (because `hr_worker` compiles only that file)
+// and re-exported here so `sys` exposes the complete sentinel set.
+pub(crate) use crate::stdio::{HR_BROKEN, HR_ERR};
 pub(crate) const HR_TIMEOUT: u64 = u64::MAX - 1;
 pub(crate) const HR_TRUNC: u64 = u64::MAX - 3;
 pub(crate) const HR_INTR: u64 = u64::MAX - 4;
@@ -10,7 +17,32 @@ pub(crate) const HR_SPAWN_INHERIT: u64 = 0;
 pub(crate) const HR_SPAWN_PIPES: u64 = 1;
 pub(crate) const HR_SPAWN_CAPTURE_OUT: u64 = 2;
 pub(crate) const HR_SPAWN_NEW_PGROUP: u64 = 4;
+/// Low bits of the `hr_proc_spawn` flags selecting the stdio mode (`HR_SPAWN_INHERIT` / `PIPES` / `CAPTURE_OUT`).
+pub(crate) const HR_SPAWN_MODE_MASK: u64 = 3;
 
+/// `which` selector of `hr_pipe_read` and readiness bits of `hr_pipe_poll_out_err`.
+pub(crate) const HR_PIPE_STDOUT: u64 = 1;
+pub(crate) const HR_PIPE_STDERR: u64 = 2;
+
+/// Bitmask returned by `hr_poll_stdin_and_stderr`.
+pub(crate) const HR_POLL_STDIN: u64 = 1;
+pub(crate) const HR_POLL_STDERR: u64 = 2;
+
+/// Return codes of `hr_fs_path_type` mirrored in `src/proc/proc.clvr`.
+pub(crate) const HR_PATH_MISSING: u64 = 0;
+pub(crate) const HR_PATH_FILE: u64 = 1;
+pub(crate) const HR_PATH_DIR: u64 = 2;
+
+/// First descriptor above `stdin` / `stdout` / `stderr`.
+pub(crate) const FIRST_NON_STANDARD_FD: c_int = 3;
+
+pub(crate) const F_DUPFD: c_int = 0;
+#[cfg(target_os = "linux")]
+pub(crate) const F_DUPFD_CLOEXEC: c_int = 1030;
+#[cfg(target_os = "macos")]
+pub(crate) const F_DUPFD_CLOEXEC: c_int = 67;
+#[cfg(test)]
+pub(crate) const F_GETFD: c_int = 1;
 pub(crate) const F_SETFD: c_int = 2;
 pub(crate) const F_GETFL: c_int = 3;
 pub(crate) const F_SETFL: c_int = 4;
@@ -29,6 +61,9 @@ pub(crate) const O_CLOEXEC: c_int = 0x1000000;
 pub(crate) const SIGKILL_OS: c_int = 9;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const SIGTERM_OS: c_int = 15;
+/// `PR_SET_PDEATHSIG` argument: `prctl` is variadic and reads it as `unsigned long`.
+#[cfg(target_os = "linux")]
+pub(crate) const PARENT_DEATH_SIGNAL: c_ulong = SIGTERM_OS as c_ulong;
 pub(crate) const SIG_DFL_VAL: usize = 0;
 
 pub(crate) const ESRCH: c_int = 3;
@@ -187,7 +222,9 @@ impl StatBuf {
         } else {
             0
         };
-        seconds.wrapping_mul(1_000_000_000).wrapping_add(nanoseconds)
+        seconds
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(nanoseconds)
     }
 }
 
@@ -220,7 +257,10 @@ pub(crate) struct Dir {
 unsafe extern "C" {
     pub(crate) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     pub(crate) fn close(fd: c_int) -> c_int;
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn pipe(fds: *mut c_int) -> c_int;
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
     pub(crate) fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub(crate) fn fork() -> c_int;
     #[cfg(target_os = "linux")]

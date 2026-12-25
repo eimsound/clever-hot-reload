@@ -118,6 +118,13 @@ impl Drop for ByteBuf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsertOutcome {
+    Inserted,
+    AlreadyPresent,
+    OutOfMemory,
+}
+
 #[derive(Clone, Copy)]
 struct DevInoSlot {
     device: u64,
@@ -191,18 +198,52 @@ impl DevInoSet {
         true
     }
 
-    /// Insert `(device, inode)`, returning `true` if newly inserted or `false` if already present / OOM.
-    pub(crate) fn insert(&mut self, device: u64, inode: u64) -> bool {
-        if self.capacity == 0 || (self.length + 1) * 2 > self.capacity {
-            let next_capacity = if self.capacity == 0 {
-                64
-            } else {
-                self.capacity * 2
-            };
-            if !self.grow(next_capacity) {
-                return false;
+    /// Insert `(device, inode)`, distinguishing newly inserted entries, duplicates, and OOM.
+    #[inline]
+    pub(crate) fn insert(&mut self, device: u64, inode: u64) -> InsertOutcome {
+        self.insert_with_max_capacity(device, inode, usize::MAX)
+    }
+
+    fn insert_with_max_capacity(
+        &mut self,
+        device: u64,
+        inode: u64,
+        max_capacity: usize,
+    ) -> InsertOutcome {
+        if self.capacity > 0 {
+            let mask = self.capacity - 1;
+            let mut slot_index = Self::hash(device, inode) & mask;
+            loop {
+                let slot = unsafe { &mut *self.slots.add(slot_index) };
+                if !slot.used {
+                    if self.length < self.capacity / 2 {
+                        slot.device = device;
+                        slot.inode = inode;
+                        slot.used = true;
+                        self.length += 1;
+                        return InsertOutcome::Inserted;
+                    }
+                    break;
+                }
+                if slot.device == device && slot.inode == inode {
+                    return InsertOutcome::AlreadyPresent;
+                }
+                slot_index = (slot_index + 1) & mask;
             }
         }
+
+        let next_capacity = if self.capacity == 0 {
+            64
+        } else {
+            match self.capacity.checked_mul(2) {
+                Some(doubled_capacity) => doubled_capacity,
+                None => return InsertOutcome::OutOfMemory,
+            }
+        };
+        if next_capacity > max_capacity || !self.grow(next_capacity) {
+            return InsertOutcome::OutOfMemory;
+        }
+
         let mask = self.capacity - 1;
         let mut slot_index = Self::hash(device, inode) & mask;
         loop {
@@ -212,10 +253,7 @@ impl DevInoSet {
                 slot.inode = inode;
                 slot.used = true;
                 self.length += 1;
-                return true;
-            }
-            if slot.device == device && slot.inode == inode {
-                return false;
+                return InsertOutcome::Inserted;
             }
             slot_index = (slot_index + 1) & mask;
         }
@@ -227,5 +265,69 @@ impl Drop for DevInoSet {
         if !self.slots.is_null() {
             unsafe { free(self.slots.cast::<c_void>()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_ino_set_tracks_duplicates_across_rehashes() {
+        let mut visited = DevInoSet::new();
+        for index in 0..200u64 {
+            assert_eq!(visited.insert(7, index * 13 + 1), InsertOutcome::Inserted);
+        }
+        assert_eq!(visited.length, 200);
+        assert!(visited.capacity >= 512);
+        for index in 0..200u64 {
+            assert_eq!(
+                visited.insert(7, index * 13 + 1),
+                InsertOutcome::AlreadyPresent
+            );
+        }
+        assert_eq!(visited.length, 200);
+    }
+
+    #[test]
+    fn dev_ino_set_distinguishes_oom_from_already_present() {
+        let mut empty_capped = DevInoSet::new();
+        assert_eq!(
+            empty_capped.insert_with_max_capacity(1, 1, 0),
+            InsertOutcome::OutOfMemory
+        );
+        assert_eq!(empty_capped.capacity, 0);
+        assert_eq!(empty_capped.length, 0);
+
+        let mut single_table = DevInoSet::new();
+        for inode in 0..32u64 {
+            assert_eq!(
+                single_table.insert_with_max_capacity(42, inode, 64),
+                InsertOutcome::Inserted
+            );
+        }
+        assert_eq!(single_table.capacity, 64);
+        assert_eq!(single_table.length, 32);
+
+        // At the exact 50% load grow threshold, duplicates still report AlreadyPresent without growing.
+        for inode in 0..32u64 {
+            assert_eq!(
+                single_table.insert_with_max_capacity(42, inode, 64),
+                InsertOutcome::AlreadyPresent
+            );
+        }
+
+        // A genuinely new entry that requires growing past max_capacity reports OutOfMemory
+        // (never masquerading as AlreadyPresent) and leaves existing entries intact.
+        assert_eq!(
+            single_table.insert_with_max_capacity(42, 999, 64),
+            InsertOutcome::OutOfMemory
+        );
+        assert_eq!(single_table.length, 32);
+        assert!(!single_table.grow(usize::MAX));
+        assert_eq!(
+            single_table.insert_with_max_capacity(42, 0, 64),
+            InsertOutcome::AlreadyPresent
+        );
     }
 }

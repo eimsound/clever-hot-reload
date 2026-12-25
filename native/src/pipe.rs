@@ -6,10 +6,13 @@ use crate::fd::SharedFd;
 use crate::os::{bytes_in, bytes_out, deadline_ns, now_ns};
 use crate::proc::{lookup_slot, with_procs};
 use crate::stdio::{
-    EINTR, EPIPE, HR_BROKEN, HR_ERR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd,
-    ignore_sigpipe, is_eagain, last_errno, poll, read, write, write_all_fd,
+    EINTR, EPIPE, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, ignore_sigpipe, is_eagain,
+    last_errno, poll, read, write, write_all_fd,
 };
-use crate::sys::{HR_INTR, HR_TIMEOUT};
+use crate::sys::{
+    HR_BROKEN, HR_ERR, HR_INTR, HR_PIPE_STDERR, HR_PIPE_STDOUT, HR_POLL_STDERR, HR_POLL_STDIN,
+    HR_TIMEOUT,
+};
 
 enum WaitOutcome {
     Ready(i16),
@@ -79,7 +82,7 @@ pub extern "C" fn hr_pipe_poll_out_err(handle: u64, timeout_milliseconds: u64) -
         },
     ];
     if poll_fd_pair[0].fd < 0 && poll_fd_pair[1].fd < 0 {
-        return 1; // both closed -> let caller read EOF
+        return HR_PIPE_STDOUT; // both closed -> let caller read EOF
     }
     let poll_timeout_milliseconds: c_int = if timeout_milliseconds == u64::MAX {
         -1
@@ -99,10 +102,10 @@ pub extern "C" fn hr_pipe_poll_out_err(handle: u64, timeout_milliseconds: u64) -
     }
     let mut mask = 0u64;
     if poll_fd_pair[0].revents != 0 {
-        mask |= 1;
+        mask |= HR_PIPE_STDOUT;
     }
     if poll_fd_pair[1].revents != 0 {
-        mask |= 2;
+        mask |= HR_PIPE_STDERR;
     }
     mask
 }
@@ -145,10 +148,10 @@ fn poll_stdin_and_stderr_fds(
     }
     let mut mask = 0u64;
     if poll_fd_pair[0].revents != 0 {
-        mask |= 1;
+        mask |= HR_POLL_STDIN;
     }
     if poll_fd_pair[1].revents != 0 {
-        mask |= 2;
+        mask |= HR_POLL_STDERR;
     }
     mask
 }
@@ -174,7 +177,11 @@ fn poll_stdin_and_handle_stderr(
         .as_ref()
         .map(|shared_fd| shared_fd.raw())
         .unwrap_or(-1);
-    poll_stdin_and_stderr_fds(standard_input_fd, raw_standard_error_fd, timeout_milliseconds)
+    poll_stdin_and_stderr_fds(
+        standard_input_fd,
+        raw_standard_error_fd,
+        timeout_milliseconds,
+    )
 }
 
 /// Poll host stdin (fd 0) and a child process's stderr pipe simultaneously.
@@ -216,8 +223,8 @@ pub unsafe extern "C" fn hr_pipe_read(
     let shared_fd_lookup = with_procs(|table| {
         let slot = lookup_slot(table, handle)?;
         match which {
-            1 => Some(SharedFd::clone_from_slot(slot.standard_output)),
-            2 => Some(SharedFd::clone_from_slot(slot.standard_error)),
+            HR_PIPE_STDOUT => Some(SharedFd::clone_from_slot(slot.standard_output)),
+            HR_PIPE_STDERR => Some(SharedFd::clone_from_slot(slot.standard_error)),
             _ => None,
         }
     });
@@ -244,8 +251,8 @@ pub unsafe extern "C" fn hr_pipe_read(
             let removed = with_procs(|table| {
                 let slot = lookup_slot(table, handle)?;
                 match which {
-                    1 => slot.take_stdout(),
-                    2 => slot.take_stderr(),
+                    HR_PIPE_STDOUT => slot.take_stdout(),
+                    HR_PIPE_STDERR => slot.take_stderr(),
                     _ => None,
                 }
             });
@@ -435,12 +442,22 @@ mod tests {
         assert_ne!(handle, 0);
         let mut buffer = [0u8; 8];
         let start_time = Instant::now();
-        let read_result =
-            unsafe { hr_pipe_read(handle, 1, buffer.as_mut_ptr(), buffer.len() as u64, 1) };
+        let read_result = unsafe {
+            hr_pipe_read(
+                handle,
+                HR_PIPE_STDOUT,
+                buffer.as_mut_ptr(),
+                buffer.len() as u64,
+                1,
+            )
+        };
         let waited = start_time.elapsed();
         hr_proc_free(handle);
         assert_eq!(read_result, HR_TIMEOUT);
-        assert!(waited >= Duration::from_millis(1), "returned after {waited:?}");
+        assert!(
+            waited >= Duration::from_millis(1),
+            "returned after {waited:?}"
+        );
     }
 
     #[test]
@@ -458,8 +475,15 @@ mod tests {
         assert_ne!(handle, 0);
 
         let mut buffer = [0u8; 64];
-        let bytes_read =
-            unsafe { hr_pipe_read(handle, 2, buffer.as_mut_ptr(), buffer.len() as u64, 2000) };
+        let bytes_read = unsafe {
+            hr_pipe_read(
+                handle,
+                HR_PIPE_STDERR,
+                buffer.as_mut_ptr(),
+                buffer.len() as u64,
+                2000,
+            )
+        };
         assert_eq!(bytes_read, 0, "expected EOF on closed stderr");
 
         let start_time = Instant::now();
@@ -493,21 +517,15 @@ mod tests {
 
         let huge_timeout = u64::MAX - 1;
         let payload = b"ok\n";
-        let bytes_written = unsafe {
-            hr_pipe_write(
-                handle,
-                payload.as_ptr(),
-                payload.len() as u64,
-                huge_timeout,
-            )
-        };
+        let bytes_written =
+            unsafe { hr_pipe_write(handle, payload.as_ptr(), payload.len() as u64, huge_timeout) };
         assert_eq!(bytes_written, payload.len() as u64);
 
         let mut buffer = [0u8; 16];
         let bytes_read = unsafe {
             hr_pipe_read(
                 handle,
-                1,
+                HR_PIPE_STDOUT,
                 buffer.as_mut_ptr(),
                 buffer.len() as u64,
                 huge_timeout,
@@ -518,7 +536,8 @@ mod tests {
 
         // Also exercise wait_fd directly with a huge timeout on an already-closed stdout fd (EOF ready).
         let standard_output_fd = with_procs(|table| {
-            lookup_slot(table, handle).and_then(|slot| SharedFd::clone_from_slot(slot.standard_output))
+            lookup_slot(table, handle)
+                .and_then(|slot| SharedFd::clone_from_slot(slot.standard_output))
         });
         if let Some(owned_fd) = standard_output_fd {
             let outcome = wait_fd(owned_fd.raw(), POLLIN, huge_timeout);
@@ -543,8 +562,13 @@ mod tests {
         assert_eq!(bytes_written, message.len() as u64);
 
         let mut received = [0u8; 32];
-        let bytes_read =
-            unsafe { read(read_fd, received.as_mut_ptr().cast::<c_void>(), received.len()) };
+        let bytes_read = unsafe {
+            read(
+                read_fd,
+                received.as_mut_ptr().cast::<c_void>(),
+                received.len(),
+            )
+        };
         assert_eq!(bytes_read, message.len() as isize);
         assert_eq!(&received[..message.len()], message);
 
@@ -567,24 +591,36 @@ mod tests {
         // 1. Neither ready -> timeout (0)
         assert_eq!(poll_stdin_and_stderr_fds(stdin_read, stderr_read, 5), 0);
 
-        // 2. Only stderr ready -> bit 1 (2)
+        // 2. Only stderr ready -> bit 1 (HR_POLL_STDERR)
         assert_eq!(unsafe { write_all_fd(stderr_write, b"e".as_ptr(), 1) }, 1);
-        assert_eq!(poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100), 2);
+        assert_eq!(
+            poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100),
+            HR_POLL_STDERR
+        );
 
-        // 3. Both stdin and stderr ready -> bit 0 | bit 1 (3)
+        // 3. Both stdin and stderr ready -> HR_POLL_STDIN | HR_POLL_STDERR
         assert_eq!(unsafe { write_all_fd(stdin_write, b"i".as_ptr(), 1) }, 1);
-        assert_eq!(poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100), 3);
+        assert_eq!(
+            poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100),
+            HR_POLL_STDIN | HR_POLL_STDERR
+        );
 
-        // 4. Drain stderr -> only stdin ready -> bit 0 (1)
+        // 4. Drain stderr -> only stdin ready -> bit 0 (HR_POLL_STDIN)
         let mut drain_byte = [0u8; 1];
         assert_eq!(
             unsafe { read(stderr_read, drain_byte.as_mut_ptr().cast::<c_void>(), 1) },
             1
         );
-        assert_eq!(poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100), 1);
+        assert_eq!(
+            poll_stdin_and_stderr_fds(stdin_read, stderr_read, 100),
+            HR_POLL_STDIN
+        );
 
-        // 5. Closed stderr (-1) with readable stdin -> bit 0 (1); after draining stdin -> timeout (0)
-        assert_eq!(poll_stdin_and_stderr_fds(stdin_read, -1, 100), 1);
+        // 5. Closed stderr (-1) with readable stdin -> HR_POLL_STDIN; after draining stdin -> timeout (0)
+        assert_eq!(
+            poll_stdin_and_stderr_fds(stdin_read, -1, 100),
+            HR_POLL_STDIN
+        );
         assert_eq!(
             unsafe { read(stdin_read, drain_byte.as_mut_ptr().cast::<c_void>(), 1) },
             1
@@ -600,7 +636,10 @@ mod tests {
         // 8. handle == 0 with injectable stdin fd polls stdin alone without depending on ambient fd 0
         assert_eq!(poll_stdin_and_handle_stderr(stdin_read, 0, 0), 0);
         assert_eq!(unsafe { write_all_fd(stdin_write, b"z".as_ptr(), 1) }, 1);
-        assert_eq!(poll_stdin_and_handle_stderr(stdin_read, 0, 100), 1);
+        assert_eq!(
+            poll_stdin_and_handle_stderr(stdin_read, 0, 100),
+            HR_POLL_STDIN
+        );
         assert_eq!(
             unsafe { read(stdin_read, drain_byte.as_mut_ptr().cast::<c_void>(), 1) },
             1
@@ -630,7 +669,7 @@ mod tests {
         while Instant::now() < deadline {
             let mask = hr_poll_stdin_and_stderr(handle, 50);
             assert_ne!(mask, HR_ERR);
-            if (mask & 2) != 0 {
+            if (mask & HR_POLL_STDERR) != 0 {
                 saw_stderr = true;
                 break;
             }
@@ -645,7 +684,7 @@ mod tests {
         let bytes_read = unsafe {
             hr_pipe_read(
                 handle,
-                2,
+                HR_PIPE_STDERR,
                 stderr_buffer.as_mut_ptr(),
                 stderr_buffer.len() as u64,
                 1000,
