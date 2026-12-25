@@ -3,6 +3,7 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+// Mirrored by `src/status/status.clvr` (checked by `crate::parity` tests in `hr_proc`).
 pub(crate) const HR_ERR: u64 = u64::MAX;
 pub(crate) const HR_BROKEN: u64 = u64::MAX - 2;
 
@@ -29,8 +30,16 @@ pub(crate) struct PollFd {
     pub(crate) revents: i16,
 }
 
+/// POSIX `nfds_t`: `unsigned long` on Linux (glibc and musl), `u32` (`unsigned int`) on macOS.
+#[cfg(target_os = "linux")]
+#[allow(non_camel_case_types)]
+pub(crate) type nfds_t = core::ffi::c_ulong;
+#[cfg(target_os = "macos")]
+#[allow(non_camel_case_types)]
+pub(crate) type nfds_t = u32;
+
 unsafe extern "C" {
-    pub(crate) fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    pub(crate) fn poll(fds: *mut PollFd, nfds: nfds_t, timeout: c_int) -> c_int;
     pub(crate) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     pub(crate) fn signal(sig: c_int, handler: usize) -> usize;
@@ -81,8 +90,13 @@ pub(crate) unsafe fn write_all_fd(fd: c_int, pointer: *const u8, length: u64) ->
     let total_bytes = length as usize;
     let mut offset = 0usize;
     while offset < total_bytes {
-        let bytes_written =
-            unsafe { write(fd, pointer.add(offset).cast::<c_void>(), total_bytes - offset) };
+        let bytes_written = unsafe {
+            write(
+                fd,
+                pointer.add(offset).cast::<c_void>(),
+                total_bytes - offset,
+            )
+        };
         if bytes_written > 0 {
             offset += bytes_written as usize;
             continue;

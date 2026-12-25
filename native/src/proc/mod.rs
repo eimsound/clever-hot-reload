@@ -161,8 +161,7 @@ impl<T> SpinMutex<T> {
     }
 }
 
-static PROCS: SpinMutex<[ProcSlot; MAX_PROCS]> =
-    SpinMutex::new([ProcSlot::EMPTY; MAX_PROCS]);
+static PROCS: SpinMutex<[ProcSlot; MAX_PROCS]> = SpinMutex::new([ProcSlot::EMPTY; MAX_PROCS]);
 
 pub(crate) fn with_procs<F, R>(callback: F) -> R
 where

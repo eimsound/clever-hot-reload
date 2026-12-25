@@ -7,16 +7,18 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use super::{NEXT_GEN, ProcSlot, encode_handle, with_procs};
 use crate::buf::ByteBuf;
 use crate::fd::SharedFd;
-use crate::os::{bytes_in, close_if_valid, make_pipe_cloexec, set_nonblock};
+use crate::os::{
+    bytes_in, close_if_valid, make_pipe_cloexec, relocate_above_standard_fds, set_nonblock,
+};
 use crate::stdio::{EAGAIN, EINTR, SIGPIPE_OS, ignore_sigpipe, last_errno, read, signal, write};
 use crate::sys::{
-    EINVAL, ENOMEM, HR_SPAWN_CAPTURE_OUT, HR_SPAWN_INHERIT, HR_SPAWN_NEW_PGROUP, HR_SPAWN_PIPES,
-    O_CLOEXEC, O_RDONLY, PthreadKey, SIG_DFL_VAL, SIGKILL_OS, _exit, chdir, dup2, execvp, fork,
-    free, isatty, kill, malloc, open, pthread_getspecific, pthread_key_create,
-    pthread_setspecific, sched_yield, setpgid, waitpid,
+    _exit, EINVAL, ENOMEM, F_SETFD, HR_SPAWN_CAPTURE_OUT, HR_SPAWN_INHERIT, HR_SPAWN_MODE_MASK,
+    HR_SPAWN_NEW_PGROUP, HR_SPAWN_PIPES, O_CLOEXEC, O_RDONLY, PthreadKey, SIG_DFL_VAL, SIGKILL_OS,
+    chdir, dup2, execvp, fcntl, fork, free, isatty, kill, malloc, open, pthread_getspecific,
+    pthread_key_create, pthread_setspecific, sched_yield, setpgid, waitpid,
 };
 #[cfg(target_os = "linux")]
-use crate::sys::{PR_SET_PDEATHSIG, SIGTERM_OS, getpid, getppid, prctl};
+use crate::sys::{PARENT_DEATH_SIGNAL, PR_SET_PDEATHSIG, getpid, getppid, prctl};
 
 const TLS_UNINIT: u8 = 0;
 const TLS_INITING: u8 = 1;
@@ -35,12 +37,7 @@ fn spawn_errno_key() -> Option<PthreadKey> {
         _ => {}
     }
     if LAST_SPAWN_ERRNO_STATE
-        .compare_exchange(
-            TLS_UNINIT,
-            TLS_INITING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
+        .compare_exchange(TLS_UNINIT, TLS_INITING, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
         let mut key: PthreadKey = 0;
@@ -174,13 +171,54 @@ impl Drop for CArgv {
 }
 
 /// Store both ends as soon as the pipe exists, so a later setup failure can close them.
-fn open_pipe(read_end: &mut c_int, write_end: &mut c_int) -> bool {
-    let Some(pipe_descriptors) = make_pipe_cloexec() else {
-        return false;
-    };
+fn open_pipe(read_end: &mut c_int, write_end: &mut c_int) -> Result<(), c_int> {
+    let pipe_descriptors = make_pipe_cloexec()?;
     *read_end = pipe_descriptors[0];
     *write_end = pipe_descriptors[1];
-    true
+    Ok(())
+}
+
+/// Open `/dev/null` read-only, close-on-exec, and numbered `>= 3` (see `make_pipe_cloexec`).
+fn open_null_input(input_fd: &mut c_int) -> Result<(), c_int> {
+    let null_fd = unsafe { open(c"/dev/null".as_ptr(), O_RDONLY | O_CLOEXEC) };
+    if null_fd < 0 {
+        return Err(last_errno());
+    }
+    *input_fd = relocate_above_standard_fds(null_fd)?;
+    Ok(())
+}
+
+/// Child-side: make `source_fd` the child's `target_fd` across `exec`. Async-signal-safe.
+///
+/// `dup2(fd, fd)` is a no-op that keeps `FD_CLOEXEC`, so when the descriptor already sits on
+/// its target (defense in depth; the parent relocates pipe ends above `2`) the flag is cleared
+/// explicitly instead.
+unsafe fn install_child_stdio(source_fd: c_int, target_fd: c_int) -> bool {
+    if source_fd < 0 {
+        return true;
+    }
+    if source_fd == target_fd {
+        return unsafe { fcntl(target_fd, F_SETFD, 0) } >= 0;
+    }
+    loop {
+        if unsafe { dup2(source_fd, target_fd) } >= 0 {
+            return true;
+        }
+        if last_errno() != EINTR {
+            return false;
+        }
+    }
+}
+
+/// Parent-side: reap `pid`, retrying on `EINTR`.
+fn wait_for_child_exit(pid: c_int) {
+    let mut wait_status: c_int = 0;
+    loop {
+        let wait_result = unsafe { waitpid(pid, &mut wait_status, 0) };
+        if wait_result >= 0 || last_errno() != EINTR {
+            break;
+        }
+    }
 }
 
 fn write_child_errno(fd: c_int, error_number: c_int) {
@@ -242,15 +280,18 @@ pub unsafe extern "C" fn hr_proc_spawn(
         ptr::null()
     };
 
-    let mode = flags & 3;
+    let mode = flags & HR_SPAWN_MODE_MASK;
     // Never isolate an inherited-TTY child into a background process group (causes SIGTTIN stop).
     let standard_input_is_terminal = unsafe { isatty(0) != 0 };
-    let create_process_group =
-        (flags & HR_SPAWN_NEW_PGROUP) != 0 && !(mode == HR_SPAWN_INHERIT && standard_input_is_terminal);
+    let create_process_group = (flags & HR_SPAWN_NEW_PGROUP) != 0
+        && !(mode == HR_SPAWN_INHERIT && standard_input_is_terminal);
 
-    let Some(error_pipe) = make_pipe_cloexec() else {
-        record_spawn_errno(last_errno());
-        return 0;
+    let error_pipe = match make_pipe_cloexec() {
+        Ok(error_pipe) => error_pipe,
+        Err(error_number) => {
+            record_spawn_errno(error_number);
+            return 0;
+        }
     };
 
     let mut child_standard_input: c_int = -1;
@@ -260,21 +301,20 @@ pub unsafe extern "C" fn hr_proc_spawn(
     let mut child_standard_error: c_int = -1;
     let mut parent_standard_error: c_int = -1;
 
-    let setup_succeeded = if mode == HR_SPAWN_PIPES {
+    let setup_result = if mode == HR_SPAWN_PIPES {
         open_pipe(&mut child_standard_input, &mut parent_standard_input)
-            && open_pipe(&mut parent_standard_output, &mut child_standard_output)
-            && open_pipe(&mut parent_standard_error, &mut child_standard_error)
+            .and_then(|()| open_pipe(&mut parent_standard_output, &mut child_standard_output))
+            .and_then(|()| open_pipe(&mut parent_standard_error, &mut child_standard_error))
     } else if mode == HR_SPAWN_CAPTURE_OUT {
-        child_standard_input = unsafe { open(c"/dev/null".as_ptr(), O_RDONLY | O_CLOEXEC) };
-        child_standard_input >= 0
-            && open_pipe(&mut parent_standard_output, &mut child_standard_output)
-            && open_pipe(&mut parent_standard_error, &mut child_standard_error)
+        open_null_input(&mut child_standard_input)
+            .and_then(|()| open_pipe(&mut parent_standard_output, &mut child_standard_output))
+            .and_then(|()| open_pipe(&mut parent_standard_error, &mut child_standard_error))
     } else {
-        true
+        Ok(())
     };
 
-    if !setup_succeeded {
-        record_spawn_errno(last_errno());
+    if let Err(error_number) = setup_result {
+        record_spawn_errno(error_number);
         close_if_valid(error_pipe[0]);
         close_if_valid(error_pipe[1]);
         close_if_valid(child_standard_input);
@@ -312,25 +352,22 @@ pub unsafe extern "C" fn hr_proc_spawn(
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = prctl(PR_SET_PDEATHSIG, SIGTERM_OS);
+                let _ = prctl(
+                    PR_SET_PDEATHSIG,
+                    PARENT_DEATH_SIGNAL,
+                    0 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                    0 as core::ffi::c_ulong,
+                );
                 if getppid() != parent_pid {
                     _exit(127);
                 }
             }
-            if child_standard_input > 0 && dup2(child_standard_input, 0) < 0 {
-                write_child_errno(error_pipe[1], last_errno());
-                _exit(127);
-            }
-            if child_standard_output >= 0
-                && child_standard_output != 1
-                && dup2(child_standard_output, 1) < 0
-            {
-                write_child_errno(error_pipe[1], last_errno());
-                _exit(127);
-            }
-            if child_standard_error >= 0
-                && child_standard_error != 2
-                && dup2(child_standard_error, 2) < 0
+            // Every source fd is close-on-exec and `>= 3` (relocated by the parent), so no
+            // `dup2` below can overwrite another source or `error_pipe[1]`.
+            if !install_child_stdio(child_standard_input, 0)
+                || !install_child_stdio(child_standard_output, 1)
+                || !install_child_stdio(child_standard_error, 2)
             {
                 write_child_errno(error_pipe[1], last_errno());
                 _exit(127);
@@ -360,7 +397,10 @@ pub unsafe extern "C" fn hr_proc_spawn(
         let bytes_read = unsafe {
             read(
                 error_pipe[0],
-                error_bytes.as_mut_ptr().add(error_bytes_read).cast::<c_void>(),
+                error_bytes
+                    .as_mut_ptr()
+                    .add(error_bytes_read)
+                    .cast::<c_void>(),
                 error_bytes.len() - error_bytes_read,
             )
         };
@@ -387,13 +427,15 @@ pub unsafe extern "C" fn hr_proc_spawn(
         } else if read_io_error != 0 {
             record_spawn_errno(read_io_error);
         }
-        let mut wait_status: c_int = 0;
-        loop {
-            let wait_result = unsafe { waitpid(pid, &mut wait_status, 0) };
-            if wait_result >= 0 || last_errno() != EINTR {
-                break;
+        if read_io_error != 0 || error_bytes_read == 0 {
+            // `error_pipe` read failed without a child exec-error report: the child may have
+            // exec'd and be running indefinitely, so kill it before the blocking `waitpid`.
+            if create_process_group {
+                let _ = unsafe { kill(-pid, SIGKILL_OS) };
             }
+            let _ = unsafe { kill(pid, SIGKILL_OS) };
         }
+        wait_for_child_exit(pid);
         close_if_valid(parent_standard_input);
         close_if_valid(parent_standard_output);
         close_if_valid(parent_standard_error);
@@ -448,9 +490,11 @@ pub unsafe extern "C" fn hr_proc_spawn(
                 return encode_handle(generation, slot_index);
             }
         }
+        if create_process_group {
+            let _ = unsafe { kill(-pid, SIGKILL_OS) };
+        }
         let _ = unsafe { kill(pid, SIGKILL_OS) };
-        let mut wait_status: c_int = 0;
-        let _ = unsafe { waitpid(pid, &mut wait_status, 0) };
+        wait_for_child_exit(pid);
         record_spawn_errno(EAGAIN);
         0
     })
@@ -487,7 +531,10 @@ mod tests {
         const NAME: &str = "proc::spawn::tests::spawn_setup_failure_does_not_leak_fds";
         if std::env::var_os("HR_FD_LEAK_CHILD").is_none() {
             let command_output = std::process::Command::new("/bin/sh")
-                .args(["-c", "ulimit -n 64 && exec \"$0\" --exact \"$1\" --nocapture"])
+                .args([
+                    "-c",
+                    "ulimit -n 64 && exec \"$0\" --exact \"$1\" --nocapture",
+                ])
                 .arg(std::env::current_exe().unwrap())
                 .arg(NAME)
                 .env("HR_FD_LEAK_CHILD", "1")
@@ -655,5 +702,169 @@ mod tests {
         invalid_argument_thread.join().unwrap();
         missing_binary_thread.join().unwrap();
         valid_binary_thread.join().unwrap();
+    }
+
+    /// Runs in a dedicated child test process so closing `0..=2` cannot affect parallel tests.
+    #[test]
+    fn spawn_with_closed_standard_fds_relocates_pipes_and_preserves_child_stdio_and_errno() {
+        use crate::pipe::{hr_pipe_read, hr_pipe_write};
+        use crate::proc::{hr_proc_close_stdin, hr_proc_free, hr_proc_poll, hr_proc_status};
+        use crate::sys::{
+            F_DUPFD_CLOEXEC, F_GETFD, FIRST_NON_STANDARD_FD, HR_PIPE_STDERR, HR_PIPE_STDOUT, close,
+        };
+        use std::time::{Duration, Instant};
+
+        const TEST_NAME: &str = "proc::spawn::tests::spawn_with_closed_standard_fds_relocates_pipes_and_preserves_child_stdio_and_errno";
+        if std::env::var_os("HR_SPAWN_LOW_FD_CHILD").is_none() {
+            let command_output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("HR_SPAWN_LOW_FD_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout_text = String::from_utf8_lossy(&command_output.stdout);
+            let stderr_text = String::from_utf8_lossy(&command_output.stderr);
+            assert!(
+                command_output.status.success() && stdout_text.contains("1 passed"),
+                "stdout:\n{stdout_text}\nstderr:\n{stderr_text}"
+            );
+            return;
+        }
+
+        struct RestoreStandardFds {
+            saved: [c_int; 3],
+        }
+        impl Drop for RestoreStandardFds {
+            fn drop(&mut self) {
+                for (target_fd, &saved_fd) in self.saved.iter().enumerate() {
+                    if saved_fd >= 0 {
+                        unsafe {
+                            let _ = dup2(saved_fd, target_fd as c_int);
+                            let _ = close(saved_fd);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut saved = [-1 as c_int; 3];
+        for (standard_fd, slot) in saved.iter_mut().enumerate() {
+            let duplicated = unsafe { fcntl(standard_fd as c_int, F_DUPFD_CLOEXEC, 24) };
+            assert!(duplicated >= 24, "failed to save standard fd {standard_fd}");
+            *slot = duplicated;
+            close_if_valid(standard_fd as c_int);
+        }
+        let restore_guard = RestoreStandardFds { saved };
+
+        // 1. HR_SPAWN_PIPES with parent 0, 1, 2 closed: child stdio must remain open across exec
+        //    (FD_CLOEXEC cleared on 0..=2) while parent pipe fds stay >= 3 with 0..=2 still closed.
+        let piped_command =
+            b"/bin/sh\0-c\0IFS= read -r line && printf 'out:%s' \"$line\" && printf 'err:%s' \"$line\" >&2\0";
+        let piped_handle = unsafe {
+            hr_proc_spawn(
+                ptr::null(),
+                0,
+                piped_command.as_ptr(),
+                piped_command.len() as u64,
+                HR_SPAWN_PIPES | HR_SPAWN_NEW_PGROUP,
+            )
+        };
+        assert_ne!(piped_handle, 0);
+        for standard_fd in 0..FIRST_NON_STANDARD_FD {
+            assert!(
+                unsafe { fcntl(standard_fd, F_GETFD) } < 0,
+                "parent standard fd {standard_fd} was unexpectedly occupied after HR_SPAWN_PIPES"
+            );
+        }
+
+        let input_payload = b"lowfd\n";
+        let bytes_written = unsafe {
+            hr_pipe_write(
+                piped_handle,
+                input_payload.as_ptr(),
+                input_payload.len() as u64,
+                2000,
+            )
+        };
+        assert_eq!(bytes_written, input_payload.len() as u64);
+        assert_eq!(hr_proc_close_stdin(piped_handle), 0);
+
+        let mut stdout_buffer = [0u8; 32];
+        let stdout_read = unsafe {
+            hr_pipe_read(
+                piped_handle,
+                HR_PIPE_STDOUT,
+                stdout_buffer.as_mut_ptr(),
+                stdout_buffer.len() as u64,
+                2000,
+            )
+        };
+        assert_eq!(stdout_read, 9);
+        assert_eq!(&stdout_buffer[..9], b"out:lowfd");
+
+        let mut stderr_buffer = [0u8; 32];
+        let stderr_read = unsafe {
+            hr_pipe_read(
+                piped_handle,
+                HR_PIPE_STDERR,
+                stderr_buffer.as_mut_ptr(),
+                stderr_buffer.len() as u64,
+                2000,
+            )
+        };
+        assert_eq!(stderr_read, 9);
+        assert_eq!(&stderr_buffer[..9], b"err:lowfd");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hr_proc_poll(piped_handle) == 0 {
+            assert!(Instant::now() < deadline, "piped child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hr_proc_status(piped_handle), 0);
+        assert_eq!(hr_proc_free(piped_handle), 0);
+
+        // 2. HR_SPAWN_CAPTURE_OUT with parent 0, 1, 2 closed: /dev/null stdin must deliver EOF.
+        let capture_command = b"/bin/sh\0-c\0cat && printf 'capture-ok'\0";
+        let capture_handle = unsafe {
+            hr_proc_spawn(
+                ptr::null(),
+                0,
+                capture_command.as_ptr(),
+                capture_command.len() as u64,
+                HR_SPAWN_CAPTURE_OUT | HR_SPAWN_NEW_PGROUP,
+            )
+        };
+        assert_ne!(capture_handle, 0);
+        let capture_read = unsafe {
+            hr_pipe_read(
+                capture_handle,
+                HR_PIPE_STDOUT,
+                stdout_buffer.as_mut_ptr(),
+                stdout_buffer.len() as u64,
+                2000,
+            )
+        };
+        assert_eq!(capture_read, 10);
+        assert_eq!(&stdout_buffer[..10], b"capture-ok");
+        assert_eq!(hr_proc_free(capture_handle), 0);
+
+        // 3. Exec failure with parent 0, 1, 2 closed: error_pipe[1] must not be clobbered by dup2.
+        const ENOENT: u64 = 2;
+        let missing_command = b"/nonexistent_hr_low_fd_binary_54321\0";
+        let failed_handle = unsafe {
+            hr_proc_spawn(
+                ptr::null(),
+                0,
+                missing_command.as_ptr(),
+                missing_command.len() as u64,
+                HR_SPAWN_PIPES | HR_SPAWN_NEW_PGROUP,
+            )
+        };
+        assert_eq!(failed_handle, 0);
+        assert_eq!(hr_proc_last_spawn_errno(), ENOENT);
+
+        for standard_fd in 0..FIRST_NON_STANDARD_FD {
+            assert!(unsafe { fcntl(standard_fd, F_GETFD) } < 0);
+        }
+        drop(restore_guard);
     }
 }

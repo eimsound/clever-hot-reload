@@ -21,6 +21,8 @@ mod buf;
 mod fd;
 mod fs;
 mod os;
+#[cfg(test)]
+mod parity;
 mod pipe;
 mod proc;
 mod stdio;
